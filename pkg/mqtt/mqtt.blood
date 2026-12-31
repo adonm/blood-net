@@ -1,0 +1,471 @@
+/// Pure-Blood MQTT 3.1.1 and MQTT 5.0 binary packet codec and topic filter matcher.
+namespace mqtt
+
+/// Decoded MQTT control packet (covering MQTT 3.1.1 level 4 and MQTT 5.0 level 5).
+@derive(Eq, Show)
+pub enum Packet {
+    Connect {
+        protocol_level: u8,
+        client_id: str,
+        clean_session: bool,
+        keep_alive: u16,
+        will_topic: Option<str>,
+        will_payload: Vec<u8>,
+        will_qos: u8,
+        will_retain: bool,
+    },
+    Subscribe {
+        packet_id: u16,
+        filters: Vec<(str, u8)>,
+    },
+    Unsubscribe {
+        packet_id: u16,
+        filters: Vec<str>,
+    },
+    Publish {
+        topic: str,
+        qos: u8,
+        retain: bool,
+        dup: bool,
+        packet_id: u16,
+        payload: Vec<u8>,
+    },
+    PubAck {
+        packet_id: u16,
+    },
+    PingReq,
+    Disconnect {
+        reason_code: u8,
+    },
+}
+
+/// Result of attempting to parse one MQTT packet from a byte buffer.
+@derive(Eq, Show)
+pub enum DecodeResult {
+    NeedMore,
+    Decoded {
+        packet: Packet,
+        consumed: u64,
+    },
+    Invalid(str),
+}
+
+priv fn mqtt_push_varint(mut out: Vec<u8>, value: u64) {
+    let x = value
+    loop {
+        let byte: u8 = (x & 0x7Fu64).to_u8()
+        x >>= 7u64
+        if x > 0u64 {
+            out.push(byte | 0x80u8)
+        } else {
+            out.push(byte)
+            break
+        }
+    }
+}
+
+/// Decodes an MQTT variable-byte integer starting at `offset`.
+/// Returns `.Some((value, bytes_consumed))`, or `.None` if incomplete/malformed (sets `malformed` via sentinel length 0 vs >4).
+priv fn mqtt_read_varint(buf: [u8], offset: u64) -> Option<(u64, u64)> {
+    let mult: u64 = 1u64
+    let val: u64 = 0u64
+    let count: u64 = 0u64
+    while count < 4u64 {
+        let pos = offset + count
+        if pos >= buf.len() {
+            return .None
+        }
+        let b = buf[pos]
+        val += ((b & 0x7Fu8).to_u64()) * mult
+        count += 1u64
+        if (b & 0x80u8) == 0u8 {
+            return .Some((val, count))
+        }
+        mult *= 128u64
+    }
+    // Overlong varint (> 4 bytes) signaled by count == 0
+    .Some((0u64, 0u64))
+}
+
+priv fn mqtt_read_u16(buf: [u8], offset: u64, end: u64) -> Option<u16> {
+    if offset + 2u64 > end {
+        return .None
+    }
+    let hi: u16 = buf[offset].to_u16()
+    let lo: u16 = buf[offset + 1u64].to_u16()
+    .Some((hi << 8u16) | lo)
+}
+
+priv fn mqtt_read_bytes(buf: [u8], offset: u64, end: u64) -> Option<(Vec<u8>, u64)> {
+    let .Some(len_u16) = mqtt_read_u16(buf, offset, end) else { return .None }
+    let n = len_u16.to_u64()
+    let start = offset + 2u64
+    if start + n > end {
+        return .None
+    }
+    let out: Vec<u8> = []
+    for i in 0u64..n {
+        out.push(buf[start + i])
+    }
+    .Some((out, start + n))
+}
+
+priv fn mqtt_read_utf8(buf: [u8], offset: u64, end: u64) -> Option<(str, u64)> {
+    let .Some((raw, next_off)) = mqtt_read_bytes(buf, offset, end) else { return .None }
+    let s_opt: Option<str> = try std.text.from_utf8_slice(raw)
+    let .Some(s) = s_opt else { return .None }
+    .Some((s, next_off))
+}
+
+priv fn mqtt_push_u16(mut out: Vec<u8>, val: u16) {
+    out.push(((val >> 8u16) & 0xFFu16).to_u8())
+    out.push((val & 0xFFu16).to_u8())
+}
+
+priv fn mqtt_push_utf8(mut out: Vec<u8>, text: str) {
+    let bytes = std.bytes.of_str(text)
+    mqtt_push_u16(mut out, bytes.len().to_u16())
+    for i in 0u64..bytes.len() {
+        out.push(bytes[i])
+    }
+}
+
+priv fn mqtt_skip_v5_props(buf: [u8], offset: u64, end: u64) -> Option<u64> {
+    let .Some((plen, pbytes)) = mqtt_read_varint(buf, offset) else { return .None }
+    if pbytes == 0u64 {
+        return .None
+    }
+    let next = offset + pbytes + plen
+    if next > end {
+        return .None
+    }
+    .Some(next)
+}
+
+/// Attempts to decode a single MQTT packet from `buf` given the connection's `protocol_level` (4 or 5).
+pub fn try_decode_packet(buf: [u8], protocol_level: u8) -> DecodeResult {
+    if buf.len() < 2u64 {
+        return .NeedMore
+    }
+    let first = buf[0u64]
+    let ptype: u8 = (first >> 4u8) & 0x0Fu8
+    let flags: u8 = first & 0x0Fu8
+
+    let .Some((rem_len, var_bytes)) = mqtt_read_varint(buf, 1u64) else {
+        return .NeedMore
+    }
+    if var_bytes == 0u64 {
+        return .Invalid("malformed remaining length")
+    }
+    let header_len = 1u64 + var_bytes
+    let total_len = header_len + rem_len
+    if buf.len() < total_len {
+        return .NeedMore
+    }
+
+    let pos = header_len
+    if ptype == 1u8 {
+        // CONNECT
+        let .Some((proto_name, p1)) = mqtt_read_utf8(buf, pos, total_len) else {
+            return .Invalid("invalid CONNECT protocol name")
+        }
+        if proto_name != "MQTT" && proto_name != "MQIsdp" {
+            return .Invalid("unsupported MQTT protocol name: $proto_name")
+        }
+        if p1 + 4u64 > total_len {
+            return .Invalid("truncated CONNECT variable header")
+        }
+        let level = buf[p1]
+        let cflags = buf[p1 + 1u64]
+        let .Some(keep_alive) = mqtt_read_u16(buf, p1 + 2u64, total_len) else {
+            return .Invalid("truncated CONNECT keep-alive")
+        }
+        let cur = p1 + 4u64
+        if level == 5u8 {
+            let .Some(after_props) = mqtt_skip_v5_props(buf, cur, total_len) else {
+                return .Invalid("invalid MQTT5 CONNECT properties")
+            }
+            cur = after_props
+        }
+        let .Some((client_id, after_cid)) = mqtt_read_utf8(buf, cur, total_len) else {
+            return .Invalid("missing CONNECT client ID")
+        }
+        cur = after_cid
+
+        let clean_session = (cflags & 0x02u8) != 0u8
+        let will_flag = (cflags & 0x04u8) != 0u8
+        let will_qos: u8 = (cflags >> 3u8) & 0x03u8
+        let will_retain = (cflags & 0x20u8) != 0u8
+        let will_topic: Option<str> = .None
+        let will_payload: Vec<u8> = []
+        if will_flag {
+            if level == 5u8 {
+                let .Some(after_wp) = mqtt_skip_v5_props(buf, cur, total_len) else {
+                    return .Invalid("invalid MQTT5 will properties")
+                }
+                cur = after_wp
+            }
+            let .Some((wt, after_wt)) = mqtt_read_utf8(buf, cur, total_len) else {
+                return .Invalid("missing CONNECT will topic")
+            }
+            let .Some((wp, after_wp2)) = mqtt_read_bytes(buf, after_wt, total_len) else {
+                return .Invalid("missing CONNECT will payload")
+            }
+            will_topic = .Some(wt)
+            will_payload = wp
+            cur = after_wp2
+        }
+        // Username and password (accepted permissively if present)
+        if (cflags & 0x80u8) != 0u8 {
+            if mqtt_read_utf8(buf, cur, total_len) is .Some((_, next_u)) {
+                cur = next_u
+            }
+        }
+        if (cflags & 0x40u8) != 0u8 {
+            if mqtt_read_bytes(buf, cur, total_len) is .Some((_, next_p)) {
+                cur = next_p
+            }
+        }
+        return .Decoded {
+            packet: .Connect {
+                protocol_level: level,
+                client_id,
+                clean_session,
+                keep_alive,
+                will_topic,
+                will_payload,
+                will_qos,
+                will_retain,
+            },
+            consumed: total_len,
+        }
+    }
+
+    if ptype == 3u8 {
+        // PUBLISH
+        let dup = (flags & 0x08u8) != 0u8
+        let qos: u8 = (flags >> 1u8) & 0x03u8
+        let retain = (flags & 0x01u8) != 0u8
+        let .Some((topic, after_topic)) = mqtt_read_utf8(buf, pos, total_len) else {
+            return .Invalid("invalid PUBLISH topic")
+        }
+        let cur = after_topic
+        let packet_id: u16 = 0u16
+        if qos > 0u8 {
+            let .Some(pid) = mqtt_read_u16(buf, cur, total_len) else {
+                return .Invalid("missing PUBLISH packet id")
+            }
+            packet_id = pid
+            cur += 2u64
+        }
+        if protocol_level == 5u8 {
+            let .Some(after_props) = mqtt_skip_v5_props(buf, cur, total_len) else {
+                return .Invalid("invalid MQTT5 PUBLISH properties")
+            }
+            cur = after_props
+        }
+        let payload: Vec<u8> = []
+        for i in cur..total_len {
+            payload.push(buf[i])
+        }
+        return .Decoded {
+            packet: .Publish { topic, qos, retain, dup, packet_id, payload },
+            consumed: total_len,
+        }
+    }
+
+    if ptype == 4u8 {
+        // PUBACK
+        let pid = mqtt_read_u16(buf, pos, total_len) ?? 0u16
+        return .Decoded { packet: .PubAck { packet_id: pid }, consumed: total_len }
+    }
+
+    if ptype == 8u8 {
+        // SUBSCRIBE
+        let .Some(pid) = mqtt_read_u16(buf, pos, total_len) else {
+            return .Invalid("missing SUBSCRIBE packet id")
+        }
+        let cur = pos + 2u64
+        if protocol_level == 5u8 {
+            let .Some(after_props) = mqtt_skip_v5_props(buf, cur, total_len) else {
+                return .Invalid("invalid MQTT5 SUBSCRIBE properties")
+            }
+            cur = after_props
+        }
+        let filters: Vec<(str, u8)> = []
+        while cur < total_len {
+            let .Some((flt, next_c)) = mqtt_read_utf8(buf, cur, total_len) else {
+                return .Invalid("invalid SUBSCRIBE topic filter")
+            }
+            if next_c >= total_len {
+                return .Invalid("missing SUBSCRIBE qos byte")
+            }
+            let req_qos: u8 = buf[next_c] & 0x03u8
+            let granted: u8 = if req_qos > 1u8 { 1u8 } else { req_qos }
+            filters.push((flt, granted))
+            cur = next_c + 1u64
+        }
+        return .Decoded { packet: .Subscribe { packet_id: pid, filters }, consumed: total_len }
+    }
+
+    if ptype == 10u8 {
+        // UNSUBSCRIBE
+        let .Some(pid) = mqtt_read_u16(buf, pos, total_len) else {
+            return .Invalid("missing UNSUBSCRIBE packet id")
+        }
+        let cur = pos + 2u64
+        if protocol_level == 5u8 {
+            let .Some(after_props) = mqtt_skip_v5_props(buf, cur, total_len) else {
+                return .Invalid("invalid MQTT5 UNSUBSCRIBE properties")
+            }
+            cur = after_props
+        }
+        let filters: Vec<str> = []
+        while cur < total_len {
+            let .Some((flt, next_c)) = mqtt_read_utf8(buf, cur, total_len) else {
+                return .Invalid("invalid UNSUBSCRIBE topic filter")
+            }
+            filters.push(flt)
+            cur = next_c
+        }
+        return .Decoded { packet: .Unsubscribe { packet_id: pid, filters }, consumed: total_len }
+    }
+
+    if ptype == 12u8 {
+        return .Decoded { packet: .PingReq, consumed: total_len }
+    }
+
+    if ptype == 14u8 {
+        let rc: u8 = if rem_len >= 1u64 { buf[pos] } else { 0u8 }
+        return .Decoded { packet: .Disconnect { reason_code: rc }, consumed: total_len }
+    }
+
+    .Invalid("unsupported MQTT control packet type $ptype")
+}
+
+/// Encodes a CONNACK packet for MQTT 3.1.1 (level 4) or MQTT 5.0 (level 5).
+pub fn encode_connack(protocol_level: u8, session_present: bool, return_code: u8) -> Vec<u8> {
+    let sp: u8 = if session_present { 1u8 } else { 0u8 }
+    if protocol_level == 5u8 {
+        [0x20u8, 0x03u8, sp, return_code, 0x00u8]
+    } else {
+        [0x20u8, 0x02u8, sp, return_code]
+    }
+}
+
+/// Encodes a SUBACK packet for MQTT 3.1.1 or MQTT 5.0.
+pub fn encode_suback(protocol_level: u8, packet_id: u16, granted: [u8]) -> Vec<u8> {
+    let body: Vec<u8> = []
+    mqtt_push_u16(mut body, packet_id)
+    if protocol_level == 5u8 {
+        body.push(0x00u8)
+    }
+    for i in 0u64..granted.len() {
+        body.push(granted[i])
+    }
+    let out: Vec<u8> = [0x90u8]
+    mqtt_push_varint(mut out, body.len())
+    for i in 0u64..body.len() {
+        out.push(body[i])
+    }
+    out
+}
+
+/// Encodes an UNSUBACK packet for MQTT 3.1.1 or MQTT 5.0.
+pub fn encode_unsuback(protocol_level: u8, packet_id: u16, count: u64) -> Vec<u8> {
+    let body: Vec<u8> = []
+    mqtt_push_u16(mut body, packet_id)
+    if protocol_level == 5u8 {
+        body.push(0x00u8)
+        for _ in 0u64..count {
+            body.push(0x00u8)
+        }
+    }
+    let out: Vec<u8> = [0xB0u8]
+    mqtt_push_varint(mut out, body.len())
+    for i in 0u64..body.len() {
+        out.push(body[i])
+    }
+    out
+}
+
+/// Encodes a PUBACK packet.
+pub fn encode_puback(packet_id: u16) -> Vec<u8> {
+    let out: Vec<u8> = [0x40u8, 0x02u8]
+    mqtt_push_u16(mut out, packet_id)
+    out
+}
+
+/// Encodes a PINGRESP packet.
+pub fn encode_pingresp() -> Vec<u8> {
+    [0xD0u8, 0x00u8]
+}
+
+/// Encodes a PUBLISH packet for MQTT 3.1.1 or MQTT 5.0.
+pub fn encode_publish(
+    protocol_level: u8,
+    topic: str,
+    payload: [u8],
+    qos: u8,
+    retain: bool,
+    packet_id: u16,
+) -> Vec<u8> {
+    let hdr: u8 = 0x30u8 | ((qos & 0x03u8) << 1u8) | (if retain { 1u8 } else { 0u8 })
+    let body: Vec<u8> = []
+    mqtt_push_utf8(mut body, topic)
+    if qos > 0u8 {
+        mqtt_push_u16(mut body, packet_id)
+    }
+    if protocol_level == 5u8 {
+        body.push(0x00u8)
+    }
+    for i in 0u64..payload.len() {
+        body.push(payload[i])
+    }
+    let out: Vec<u8> = [hdr]
+    mqtt_push_varint(mut out, body.len())
+    for i in 0u64..body.len() {
+        out.push(body[i])
+    }
+    out
+}
+
+/// MQTT 3.1.1 / 5.0 topic filter matching supporting exact levels, `+`, and `#`.
+/// Per MQTT spec §4.7.2, topics beginning with `$` do not match filters starting with `+` or `#`.
+pub fn topic_matches(filter: str, topic: str) -> bool {
+    if filter.is_empty() || topic.is_empty() {
+        return false
+    }
+    if topic.starts_with("$") && (filter.starts_with("+") || filter.starts_with("#")) {
+        return false
+    }
+    if filter == topic {
+        return true
+    }
+    let f_parts = filter.split("/")
+    let t_parts = topic.split("/")
+    let fi: u64 = 0u64
+    let ti: u64 = 0u64
+    while fi < f_parts.len() {
+        let fp = f_parts[fi]
+        if fp == "#" {
+            return true
+        }
+        if ti >= t_parts.len() {
+            return false
+        }
+        if fp != "+" && fp != t_parts[ti] {
+            return false
+        }
+        fi += 1u64
+        ti += 1u64
+    }
+    if ti == t_parts.len() {
+        return true
+    }
+    // Filter `a/b/#` also matches `a/b`
+    if fi + 1u64 == f_parts.len() && f_parts[fi] == "#" {
+        return true
+    }
+    false
+}

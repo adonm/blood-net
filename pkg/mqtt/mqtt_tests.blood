@@ -1,0 +1,42 @@
+namespace mqtt
+
+test "mqtt 3.1.1 and 5.0 codec and topic matching" {
+    assert topic_matches("devices/dev1/telemetry", "devices/dev1/telemetry")
+    assert topic_matches("devices/+/telemetry", "devices/dev1/telemetry")
+    assert topic_matches("devices/#", "devices/dev1/telemetry/temp")
+    assert !topic_matches("#", "$$aws/events/presence/connected/c1")
+    assert !topic_matches("+/events/#", "$$aws/events/presence/connected/c1")
+    assert topic_matches("$$aws/events/presence/disconnected/c1", "$$aws/events/presence/disconnected/c1")
+
+    let pub4 = encode_publish(4u8, "devices/x/cmd", std.bytes.of_str("hello"), 1u8, false, 7u16)
+    let dec4 = try_decode_packet(pub4, 4u8)
+    match dec4 {
+        .Decoded { packet: .Publish { topic, qos, packet_id, payload, .. }, consumed } => {
+            assert consumed == pub4.len()
+            assert topic == "devices/x/cmd"
+            assert qos == 1u8
+            assert packet_id == 7u16
+            assert payload == std.bytes.of_str("hello")
+        },
+        _ => assert false,
+    }
+
+    let pub5 = encode_publish(5u8, "a/b", std.bytes.of_str("v5"), 0u8, true, 0u16)
+    match try_decode_packet(pub5, 5u8) {
+        .Decoded { packet: .Publish { topic, qos, retain, payload, .. }, consumed } => {
+            assert consumed == pub5.len()
+            assert topic == "a/b"
+            assert qos == 0u8
+            assert retain
+            assert payload == std.bytes.of_str("v5")
+        },
+        _ => assert false,
+    }
+
+    assert encode_connack(4u8, false, 0u8) == [0x20u8, 0x02u8, 0x00u8, 0x00u8]
+    assert encode_connack(4u8, true, 0u8) == [0x20u8, 0x02u8, 0x01u8, 0x00u8]
+    assert encode_connack(5u8, false, 0u8) == [0x20u8, 0x03u8, 0x00u8, 0x00u8, 0x00u8]
+    assert encode_suback(4u8, 1u16, [1u8]) == [0x90u8, 0x03u8, 0x00u8, 0x01u8, 0x01u8]
+    assert encode_puback(9u16) == [0x40u8, 0x02u8, 0x00u8, 0x09u8]
+    assert encode_pingresp() == [0xD0u8, 0x00u8]
+}
