@@ -1,0 +1,339 @@
+/// Pure wire-codec and live AF_UNIX mock tests for `docker`.
+namespace docker
+
+priv fn mock_docker_frame(stream_type: u8, payload: [u8]) -> Vec<u8> {
+    let buf = std.bytes.Bytes.with_capacity(8u64 + payload.len())
+    buf.push_byte(stream_type)
+    buf.push_byte(0u8)
+    buf.push_byte(0u8)
+    buf.push_byte(0u8)
+    buf.push_u32_be(payload.len().to_u32())
+    buf.push_bytes(payload)
+    std.bytes.Bytes.into_vec(move buf)
+}
+
+priv fn mock_docker_http_resp(status_line: str, body: [u8]) -> Vec<u8> {
+    let buf = std.bytes.Bytes.with_capacity(128u64 + body.len())
+    buf.push_str("HTTP/1.1 ")
+    buf.push_str(status_line)
+    buf.push_str("\r\nContent-Length: ")
+    buf.push_u64(body.len())
+    buf.push_str("\r\n\r\n")
+    buf.push_bytes(body)
+    std.bytes.Bytes.into_vec(move buf)
+}
+
+priv fn mock_docker_route(line: str) -> Vec<u8> {
+    if line.contains(" /_ping ") {
+        return mock_docker_http_resp("200 OK", std.bytes.of_str("OK"))
+    }
+    if line.contains("GET ") && line.contains("/images/") && line.contains("/json ") {
+        return mock_docker_http_resp("200 OK", std.bytes.of_str("{\"Id\":\"sha256:abc\"}"))
+    }
+    if line.contains("POST ") && line.contains("/containers/create") {
+        return mock_docker_http_resp("201 Created", std.bytes.of_str("{\"Id\":\"deadbeef1234\"}"))
+    }
+    if line.contains("/start ") && line.contains("/containers/") {
+        return std.bytes.of_str("HTTP/1.1 204 No Content\r\n\r\n")
+    }
+    if line.contains("GET ") && line.contains("/containers/deadbeef1234/json ") {
+        let body = "{\"Id\":\"deadbeef1234\",\"State\":{\"Running\":true,\"ExitCode\":0},\"NetworkSettings\":{\"Ports\":{\"5432/tcp\":[{\"HostIp\":\"127.0.0.1\",\"HostPort\":\"45432\"}]}}}"
+        return mock_docker_http_resp("200 OK", std.bytes.of_str(body))
+    }
+    if line.contains("POST ") && line.contains("/containers/deadbeef1234/exec ") {
+        return mock_docker_http_resp("201 Created", std.bytes.of_str("{\"Id\":\"exec999\"}"))
+    }
+    if line.contains("POST ") && line.contains("/exec/exec999/start ") {
+        let payload = mock_docker_frame(1u8, std.bytes.of_str("SELECT 1;\n"))
+        return mock_docker_http_resp("200 OK", payload)
+    }
+    if line.contains("GET ") && line.contains("/exec/exec999/json ") {
+        return mock_docker_http_resp("200 OK", std.bytes.of_str("{\"ExitCode\":0}"))
+    }
+    if line.contains("/wait ") {
+        return std.bytes.of_str(
+            "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n10\r\n{\"StatusCode\":0}\r\n0\r\n\r\n"
+        )
+    }
+    if line.contains("/logs?") {
+        let f1 = mock_docker_frame(1u8, std.bytes.of_str("{\"docker\":\"ok\"}"))
+        let f2 = mock_docker_frame(2u8, std.bytes.of_str("container-stderr\n"))
+        let payload = std.bytes.Bytes.with_capacity(f1.len() + f2.len())
+        payload.push_bytes(f1)
+        payload.push_bytes(f2)
+        return mock_docker_http_resp("200 OK", payload.view_of())
+    }
+    if line.contains("/restart?") || line.contains("/stop?") || line.starts_with("DELETE ") {
+        return std.bytes.of_str("HTTP/1.1 204 No Content\r\n\r\n")
+    }
+    mock_docker_http_resp("404 Not Found", [])
+}
+
+priv fn mock_docker_serve_13(move lfd: std.os.Fd) -> bool needs { std.sys.Net } {
+    defer std.sys.Net.close_quiet(move lfd)
+    let handled: u64 = 0u64
+    for _ in 0u64..13u64 {
+        let .Ok(conn) = (try std.sys.Net.accept(lfd)) else { break }
+        defer std.sys.Net.close_quiet(move conn)
+        let req_buf = std.bytes.Bytes.with_capacity(4096u64)
+        loop {
+            let text = std.text.from_utf8_lossy(req_buf.view_of())
+            if text.contains("\r\n\r\n") {
+                break
+            }
+            let .Ok(n) = (try std.sys.Net.recv_upto(conn, mut req_buf, 4096u64)) else { break }
+            if n == 0u64 {
+                break
+            }
+        }
+        let raw_text = std.text.from_utf8_lossy(req_buf.view_of())
+        let line_end = raw_text.find("\r\n") catch { std.NotFound { .. } => raw_text.len() }
+        let req_line = raw_text[0u64..line_end].clone()
+        let resp = mock_docker_route(req_line)
+        let _ = try std.sys.Net.send(conn, resp)
+        handled += 1u64
+    }
+    handled == 13u64
+}
+
+priv fn run_docker_unix_lifecycle(sock_path: str) -> bool needs { std.sys.Net } fails { DockerError } {
+    let .Some(client) = DockerClient.detect([sock_path.clone()]) else {
+        return false
+    }
+    if !client.image_exists("postgres:17") {
+        return false
+    }
+    let spec = DockerContainerSpec {
+        image: "postgres:17",
+        cmd: ["postgres"],
+        env: ["POSTGRES_USER=rdsadmin"],
+        binds: [],
+        working_dir: "",
+        memory_bytes: 0i64,
+        port_bindings: [DockerPortBinding { container_port: "5432/tcp", host_ip: "127.0.0.1", host_port: "0" }],
+        labels: Map.new(),
+        auto_remove: false,
+    }
+    let cid = client.create_container(spec, "test-pg")?
+    if cid != "deadbeef1234" { return false }
+    client.start_container(cid)?
+    let info = client.inspect_container(cid)?
+    if !info.running || info.mapped_ports.get_cloned("5432/tcp") != .Some(45432u16) { return false }
+    let exec_res = client.exec_run(cid, ["pg_dump", "-U", "rdsadmin"])?
+    if exec_res.exit_code != 0i64 || exec_res.stdout != "SELECT 1;\n" { return false }
+    let wait_res = client.wait_container(cid)?
+    if wait_res.status_code != 0i64 { return false }
+    let (c_out, c_err) = client.container_logs(cid)?
+    if c_out != "{\"docker\":\"ok\"}" || !c_err.contains("container-stderr") { return false }
+    client.restart_container(cid, 2u64)?
+    client.stop_container(cid, 2u64)?
+    client.remove_container(cid)?
+    true
+}
+
+test "Docker Engine HTTP/1.1 wire framing, port bindings, inspect parsing, chunked decoding, and socket candidates" {
+    let labels: Map<str, str> = Map.new()
+    labels.insert("blood.docker.managed", "true")
+    let spec = DockerContainerSpec {
+        image: "postgis/postgis:17-3.5",
+        cmd: ["postgres", "-c", "wal_level=logical"],
+        env: ["POSTGRES_USER=rdsadmin"],
+        binds: ["/tmp/task:/var/task:ro"],
+        working_dir: "/var/task",
+        memory_bytes: 134_217_728i64,
+        port_bindings: [
+            DockerPortBinding { container_port: "5432/tcp", host_ip: "127.0.0.1", host_port: "0" },
+        ],
+        labels,
+        auto_remove: true,
+    }
+    let create_json = build_create_container_body(spec)
+    assert create_json.contains("\"Image\":\"postgis/postgis:17-3.5\"")
+    assert create_json.contains("\"ExposedPorts\":{\"5432/tcp\":{}}")
+    assert create_json.contains("\"PortBindings\":{\"5432/tcp\":[{\"HostIp\":\"127.0.0.1\",\"HostPort\":\"0\"}]}")
+    assert create_json.contains("\"Labels\":{\"blood.docker.managed\":\"true\"}")
+    assert create_json.contains("\"AutoRemove\":true")
+
+    let req_bytes = build_http_request(DockerHttpRequest {
+        method: "POST",
+        path: "/v1.43/containers/create",
+        host: "docker",
+        body: std.bytes.of_str(create_json),
+        content_type: "application/json",
+    })
+    let req_text = std.text.from_utf8_slice(req_bytes)?
+    assert req_text.starts_with("POST /v1.43/containers/create HTTP/1.1\r\nHost: docker\r\n")
+    assert req_text.contains("Content-Type: application/json\r\n")
+
+    // Inspect response with mapped host port
+    let insp_json = """
+        {"Id":"cid999","State":{"Running":true,"ExitCode":0},"NetworkSettings":{"Ports":{"5432/tcp":[{"HostIp":"127.0.0.1","HostPort":"41234"}]}}}
+        """
+    let insp = parse_inspect_container(std.bytes.of_str(insp_json))?
+    assert insp.id == "cid999"
+    assert insp.running
+    assert insp.exit_code == 0i64
+    assert insp.mapped_ports.get_cloned("5432/tcp") == .Some(41234u16)
+
+    // Exec exit code parsing
+    assert parse_exec_exit_code(std.bytes.of_str("{\"ExitCode\":0}"))? == 0i64
+    assert parse_exec_exit_code(std.bytes.of_str("{\"ExitCode\":2}"))? == 2i64
+
+    // Chunked response & wait parsing
+    let resp_ch = parse_http_response(std.bytes.of_str(
+        "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n10\r\n{\"StatusCode\":0,\r\n1c\r\n\"Error\":{\"Message\":\"clean\"}}\r\n0\r\n\r\n"
+    ))?
+    assert resp_ch.status == 200u16
+    let wr = parse_wait_response(resp_ch.body)?
+    assert wr.status_code == 0i64
+    assert wr.error_message == .Some("clean")
+
+    // Malformed HTTP response -> Protocol error
+    assert (try parse_http_response(std.bytes.of_str("NOT-HTTP"))) is .Err(.Protocol(_))
+
+    // Multiplexed stream demux
+    let framed: Vec<u8> = [
+        1u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 3u8, 'o', 'u', 't',
+        2u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 3u8, 'e', 'r', 'r',
+    ]
+    let (out_s, err_s) = strip_docker_stream_headers(framed)
+    assert out_s == "out" && err_s == "err"
+    let (plain_s, plain_e) = strip_docker_stream_headers(std.bytes.of_str("plain-tty-log"))
+    assert plain_s == "plain-tty-log" && plain_e == ""
+
+    // Endpoint parsing & socket candidates
+    assert (parse_tcp_endpoint("tcp://127.0.0.1:2375")?).port() == 2375u16
+    assert (parse_tcp_endpoint("http://localhost:2376")?).port() == 2376u16
+    assert (try parse_tcp_endpoint("tcp://127.0.0.1")) is .Err(.InvalidEndpoint(_))
+    assert normalize_unix_socket_path("unix:///var/run/docker.sock")? == "/var/run/docker.sock"
+    assert (try normalize_unix_socket_path("")) is .Err(.InvalidEndpoint(_))
+    assert url_encode_component("postgis/postgis:17-3.5") == "postgis%2Fpostgis%3A17-3.5"
+
+    let cands = docker_socket_candidates(DockerSocketEnv {
+        configured: "/var/run/docker.sock",
+        docker_host: "",
+        xdg_runtime_dir: "/run/user/1000",
+    })
+    assert cands.len() >= 3u64
+    assert cands[0u64] == "/run/user/1000/podman/podman.sock"
+    assert cands[1u64] == "/var/run/docker.sock"
+
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Test, std.sys.Net.Live } {
+        std.sys.Env.Test.set("TMPDIR", "/memtmp")
+        std.sys.Fs.make_dir_all("/memtmp")?
+        let miss_tmp = std.r#test.TempDir.with_prefix("blood-docker-miss")?
+        defer miss_tmp.close_quiet()
+        let missing_sock = miss_tmp.join("nonexistent.sock")?
+        let client = DockerClient.new(missing_sock)
+        assert !client.ping()
+        assert !client.image_exists("postgres:17")
+        assert DockerClient.detect([missing_sock]) is .None
+        let http_err = DockerError.Http(500u16, "daemon error")
+        assert "$http_err".contains("500")
+    }
+}
+
+priv fn open_unix_socket_temp_dir(sock_name: str) -> std.r#test.TempDir needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError } {
+    // AF_UNIX sun_path is capped at std.os.UNIX_PATH_MAX (103 bytes on macOS, 107 on Linux).
+    // macOS runners set TMPDIR under /var/folders/.../T/ (canonicalized to /private/var/folders/...),
+    // which overflows sun_path once nested under a TempDir; fall back to /tmp when too long.
+    let candidate = std.r#test.TempDir.with_prefix("fd")?
+    if candidate.path().len() + 1u64 + sock_name.len() <= std.os.UNIX_PATH_MAX {
+        return move candidate
+    }
+    candidate.close_quiet()
+    std.r#test.TempDir.new_in("/tmp", "fd")?
+}
+
+test "DockerClient full HTTP/1.1 lifecycle including inspect and exec over real AF_UNIX socket" {
+    provide { std.sys.SystemFs, std.sys.Env.Snapshot, std.sys.Clock.Test, std.sys.Net.Live, std.sys.Unix.Live, std.sys.Threads.Live } {
+        let tmp = open_unix_socket_temp_dir("s.sock")?
+        defer tmp.close_quiet()
+        let sock_path = tmp.join("s.sock")?
+
+        let listener = std.sys.Unix.listen(sock_path, 16i32)?
+        let srv_res = std.sys.Thread.spawn<std.os.Fd, bool>(
+            move listener,
+            std.sys.Thread.Options {},
+            { move lfd => mock_docker_serve_13(move lfd) },
+        )
+        let srv_thread = match move srv_res {
+            .Ok(t) => move t,
+            .Err(err) => {
+                std.sys.Net.close_quiet(move err.arg)
+                assert false
+                return
+            },
+        }
+        let client_res = try run_docker_unix_lifecycle(sock_path)
+        let srv_ok = std.sys.Thread.join(move srv_thread)
+        assert srv_ok
+        assert client_res == .Ok(true)
+    }
+}
+
+test "foundation spec reconcile and reachability" {
+    // 1. Extended DockerContainerSpec fields serialize cleanly
+    let spec = DockerContainerSpec.basic("valkey/valkey:8-alpine")
+    spec.entrypoint = ["valkey-server"]
+    spec.cmd = ["--save", ""]
+    spec.extra_hosts = ["host.docker.internal:host-gateway"]
+    spec.network_mode = "bridge"
+    spec.user = "1000:1000"
+    spec.shm_size_bytes = 67_108_864i64
+    spec.labels = managed_labels("elasticache", "inst-1", "my-cluster")
+    let body = build_create_container_body(spec)
+    assert body.contains("\"Entrypoint\":[\"valkey-server\"]")
+    assert body.contains("\"ExtraHosts\":[\"host.docker.internal:host-gateway\"]")
+    assert body.contains("\"NetworkMode\":\"bridge\"")
+    assert body.contains("\"User\":\"1000:1000\"")
+    assert body.contains("\"ShmSize\":67108864")
+    assert body.contains("\"blood.docker.managed\":\"true\"")
+    assert body.contains("\"blood.docker.service\":\"elasticache\"")
+    assert body.contains("\"blood.docker.instance\":\"inst-1\"")
+    assert body.contains("\"blood.docker.resource\":\"my-cluster\"")
+
+    // 2. Label filter JSON + container list parsing
+    let flt = build_label_filters_json(["blood.docker.managed=true", "blood.docker.service=rds"])
+    assert flt == "{\"label\":[\"blood.docker.managed=true\",\"blood.docker.service=rds\"]}"
+    let raw_list = "[{\"Id\":\"abc123\",\"Names\":[\"/blood-rds-1\"],\"Image\":\"postgres:17\",\"State\":\"running\",\"Status\":\"Up 2m\",\"Labels\":{\"blood.docker.managed\":\"true\",\"blood.docker.service\":\"rds\",\"blood.docker.instance\":\"i1\"}}]"
+    let parsed = parse_container_list(std.bytes.of_str(raw_list))?
+    assert parsed.len() == 1u64
+    assert parsed[0u64].id == "abc123"
+    assert parsed[0u64].state == "running"
+    assert parsed[0u64].labels.get_cloned(SERVICE_LABEL) == .Some("rds")
+
+    // 3. Engine classification & host reachability URL rewriting
+    assert classify_engine_from_daemon_json("{\"Components\":[{\"Name\":\"Podman Engine\"}]}", "{}") == .Podman
+    assert classify_engine_from_daemon_json("{\"Components\":[{\"Name\":\"Engine\"}]}", "{\"ServerVersion\":\"27.0.1\",\"Name\":\"docker-desktop\"}") == .Docker
+    let pod_reach = build_host_reachability(.Podman, "", "/tmp/blood-ca.pem")
+    assert pod_reach.host_alias == "host.containers.internal"
+    assert pod_reach.extra_hosts.contains("host.docker.internal:host-gateway")
+    assert rewrite_endpoint_for_container("http://localhost:4566", pod_reach.host_alias) == "http://host.containers.internal:4566"
+    assert rewrite_endpoint_for_container("https://127.0.0.1:4566/iceberg/v1", "host.docker.internal") == "https://host.docker.internal:4566/iceberg/v1"
+    assert rewrite_endpoint_for_container("https://custom.example.com:4566", pod_reach.host_alias) == "https://custom.example.com:4566"
+    let aws_env = build_container_aws_env(pod_reach, "https://localhost:4566", "us-west-2")
+    assert aws_env.contains("AWS_ENDPOINT_URL=https://host.containers.internal:4566")
+    assert aws_env.contains("AWS_CA_BUNDLE=/etc/blood/ca.pem")
+    assert aws_env.contains("NODE_EXTRA_CA_CERTS=/etc/blood/ca.pem")
+
+    // 4. Docker Hub image qualification for rootless Podman
+    assert qualify_dockerhub_image("postgres:17") == "docker.io/library/postgres:17"
+    assert qualify_dockerhub_image("valkey/valkey:8-alpine") == "docker.io/valkey/valkey:8-alpine"
+    assert qualify_dockerhub_image("public.ecr.aws/lambda/python:3.12") == "public.ecr.aws/lambda/python:3.12"
+    assert qualify_dockerhub_image("localhost:5000/my-app:v1") == "localhost:5000/my-app:v1"
+
+    // 5. Custom HTTP/1.1 request builder
+    let wire = build_http_request_with_headers(
+        "POST",
+        "/2015-03-31/functions/function/invocations",
+        "127.0.0.1:9000",
+        [("Content-Type", "application/json"), ("X-Custom", "yes")],
+        std.bytes.of_str("{\"hi\":1}"),
+    )
+    let wire_s = std.text.from_utf8_lossy(wire)
+    assert wire_s.starts_with("POST /2015-03-31/functions/function/invocations HTTP/1.1\r\n")
+    assert wire_s.contains("Content-Type: application/json\r\n")
+    assert wire_s.contains("X-Custom: yes\r\n")
+    assert wire_s.contains("Content-Length: 8\r\n")
+}

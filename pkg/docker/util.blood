@@ -1,0 +1,146 @@
+/// Internal JSON and ASCII helpers shared by the Docker Engine client.
+namespace docker
+
+priv fn ascii_lower(s: str) -> str {
+    let raw = std.bytes.of_str(s)
+    let out = std.bytes.Bytes.with_capacity(raw.len())
+    for i in 0..raw.len() {
+        let b = raw[i]
+        if b >= 'A' && b <= 'Z' {
+            out.push_byte(b + 32u8)
+        } else {
+            out.push_byte(b)
+        }
+    }
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+priv fn eq_ascii_ci(a: str, b: str) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    for i in 0..a.len() {
+        let ca = a.byte(i)
+        let cb = b.byte(i)
+        let la = if ca >= 'A' && ca <= 'Z' { ca + 32u8 } else { ca }
+        let lb = if cb >= 'A' && cb <= 'Z' { cb + 32u8 } else { cb }
+        if la != lb {
+            return false
+        }
+    }
+    true
+}
+
+priv fn parse_json(bytes: [u8]) -> Option<std.json.Value> {
+    if bytes.len() == 0u64 {
+        return .None
+    }
+    let parsed = std.json.Value.parse_bytes(bytes) catch { std.json.Bad { .. } => return .None }
+    .Some(move parsed)
+}
+
+priv fn parse_json_str(text: str) -> Option<std.json.Value> {
+    if text.is_empty() {
+        return .None
+    }
+    let parsed = std.json.Value.parse(text) catch { std.json.Bad { .. } => return .None }
+    .Some(move parsed)
+}
+
+priv fn json_get(v: std.json.Value, key: str) -> Option<std.json.Value> {
+    let found = v.get(key) catch { std.NotFound { .. } => return .None }
+    .Some(move found)
+}
+
+priv fn json_str(v: std.json.Value, key: str) -> Option<str> {
+    let .Some(child) = json_get(v, key) else { return .None }
+    child.as_str()
+}
+
+priv fn json_str_or(v: std.json.Value, key: str, default: str) -> str {
+    json_str(v, key) ?? default
+}
+
+priv fn json_i64(v: std.json.Value, key: str) -> Option<i64> {
+    let .Some(child) = json_get(v, key) else { return .None }
+    child.as_i64()
+}
+
+priv fn json_bool(v: std.json.Value, key: str) -> Option<bool> {
+    let .Some(child) = json_get(v, key) else { return .None }
+    child.as_bool()
+}
+
+priv fn json_list(v: std.json.Value, key: str) -> Vec<std.json.Value> {
+    let .Some(child) = json_get(v, key) else { return [] }
+    let out: Vec<std.json.Value> = []
+    match child {
+        .List { items } => {
+            for i in 0..items.len() {
+                out.push(items[i].clone())
+            }
+        },
+        _ => (),
+    }
+    out
+}
+
+priv fn json_str_list(v: std.json.Value, key: str) -> Vec<str> {
+    let items = json_list(v, key)
+    let out: Vec<str> = []
+    for item in items {
+        if item.as_str() is .Some(s) {
+            out.push(s)
+        }
+    }
+    out
+}
+
+priv fn json_entries(v: std.json.Value) -> Vec<(str, std.json.Value)> {
+    let out: Vec<(str, std.json.Value)> = []
+    match v {
+        .Object { keys, values } => {
+            let n = if keys.len() < values.len() { keys.len() } else { values.len() }
+            for i in 0..n {
+                out.push((keys[i].clone(), values[i].clone()))
+            }
+        },
+        _ => (),
+    }
+    out
+}
+
+priv fn json_str_map(v: std.json.Value, key: str) -> Map<str, str> {
+    let out: Map<str, str> = Map.new()
+    let .Some(child) = json_get(v, key) else { return out }
+    match child {
+        .Object { keys, values } => {
+            let n = if keys.len() < values.len() { keys.len() } else { values.len() }
+            for i in 0..n {
+                if values[i].as_str() is .Some(s) {
+                    let _ = out.put(keys[i].clone(), s)
+                }
+            }
+        },
+        _ => (),
+    }
+    out
+}
+
+priv fn write_str_map(mut w: std.json.Writer, m: Map<str, str>) {
+    let pairs = m.entries()
+    pairs.sort_by({ a, b => a.0.cmp(b.0) })
+    w.begin_object()
+    for pair in pairs {
+        w.field_str(pair.0, pair.1)
+    }
+    w.end_object()
+}
+
+priv fn write_str_list(mut w: std.json.Writer, items: Vec<str>) {
+    w.begin_array()
+    for item in items {
+        w.str(item)
+    }
+    w.end_array()
+}

@@ -1,0 +1,151 @@
+/// Managed container labels, listing, and deterministic orphan reconciliation for Docker/Podman.
+namespace docker
+
+pub const MANAGED_LABEL: str = "blood.docker.managed"
+pub const SERVICE_LABEL: str = "blood.docker.service"
+pub const INSTANCE_LABEL: str = "blood.docker.instance"
+pub const RESOURCE_LABEL: str = "blood.docker.resource"
+
+/// Summary of one container returned by `GET /{api_version}/containers/json`.
+@derive(Eq, Show)
+pub struct DockerContainerSummary {
+    pub id: str,
+    pub names: Vec<str>,
+    pub image: str,
+    pub state: str,
+    pub status: str,
+    pub labels: Map<str, str>,
+}
+
+/// Builds the standard set of labels applied to every managed container.
+pub fn managed_labels(service: str, instance_id: str, resource: str) -> Map<str, str> {
+    let labels: Map<str, str> = Map.new()
+    labels.insert(MANAGED_LABEL.clone(), "true")
+    if !service.is_empty() {
+        labels.insert(SERVICE_LABEL.clone(), service.clone())
+    }
+    if !instance_id.is_empty() {
+        labels.insert(INSTANCE_LABEL.clone(), instance_id.clone())
+    }
+    if !resource.is_empty() {
+        labels.insert(RESOURCE_LABEL.clone(), resource.clone())
+    }
+    labels
+}
+
+/// Builds the JSON filter string for `GET /containers/json?filters=...` from `key=val` label predicates.
+pub fn build_label_filters_json(label_filters: Vec<str>) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.key("label")
+    write_str_list(mut w, label_filters)
+    w.end_object()
+    w.finish()
+}
+
+/// Parses a `GET /{api_version}/containers/json` JSON array into [[DockerContainerSummary]] records.
+pub fn parse_container_list(body: [u8]) -> Vec<DockerContainerSummary> fails { DockerError } {
+    let .Some(root) = parse_json(body) else {
+        fail DockerError.Protocol("invalid JSON in container list response")
+    }
+    let .List { items } = root else {
+        fail DockerError.Protocol("expected JSON array for container list")
+    }
+    let out: Vec<DockerContainerSummary> = []
+    for i in 0u64..items.len() {
+        let item = items[i]
+        let id = json_str(item, "Id") ?? ""
+        if id.is_empty() {
+            continue
+        }
+        let image = json_str(item, "Image") ?? ""
+        let state = json_str(item, "State") ?? ""
+        let status = json_str(item, "Status") ?? ""
+        let names = json_str_list(item, "Names")
+        let labels = json_str_map(item, "Labels")
+        out.push(DockerContainerSummary {
+            id,
+            names,
+            image,
+            state,
+            status,
+            labels,
+        })
+    }
+    out
+}
+
+/// Lists containers from Docker/Podman with optional `all` flag and `key=value` label filters.
+pub fn DockerClient.list_containers(
+    c: DockerClient,
+    all: bool = true,
+    label_filters: Vec<str> = [],
+) -> Vec<DockerContainerSummary> needs { std.sys.Net } fails { DockerError } {
+    let all_q = if all { "1" } else { "0" }
+    let path = if label_filters.is_empty() {
+        "/${c.api_version}/containers/json?all=$all_q"
+    } else {
+        let flt = url_encode_component(build_label_filters_json(label_filters))
+        "/${c.api_version}/containers/json?all=$all_q&filters=$flt"
+    }
+    let resp = c.request("GET", path, [], "")?
+    if resp.status < 200u16 || resp.status >= 300u16 {
+        let msg = std.text.from_utf8_lossy(resp.body)
+        fail DockerError.Http(resp.status, msg)
+    }
+    parse_container_list(resp.body)?
+}
+
+/// Lists all containers carrying `blood.docker.managed=true`, optionally narrowed to one `service`.
+pub fn DockerClient.list_managed_containers(
+    c: DockerClient,
+    service_filter: Option<str> = .None,
+) -> Vec<DockerContainerSummary> needs { std.sys.Net } fails { DockerError } {
+    let filters: Vec<str> = ["$MANAGED_LABEL=true"]
+    if service_filter is .Some(svc) {
+        if !svc.is_empty() {
+            filters.push("$SERVICE_LABEL=$svc")
+        }
+    }
+    c.list_containers(true, filters)?
+}
+
+/// Force-removes all managed containers matching `service_filter` except those belonging to `keep_instance`.
+/// Returns the number of containers removed.
+pub fn DockerClient.reconcile_orphans(
+    c: DockerClient,
+    service_filter: Option<str> = .None,
+    keep_instance: Option<str> = .None,
+) -> u64 needs { std.sys.Net } {
+    let list_res = try c.list_managed_containers(service_filter)
+    let .Ok(containers) = list_res else { return 0u64 }
+    let removed: u64 = 0u64
+    for ctr in containers {
+        if keep_instance is .Some(keep) {
+            if !keep.is_empty() && ctr.labels.get_cloned(INSTANCE_LABEL) == .Some(keep.clone()) {
+                continue
+            }
+        }
+        if (try c.remove_container(ctr.id, DockerRemoveOptions.force_all())) is .Ok(_) {
+            removed += 1u64
+        }
+    }
+    removed
+}
+
+/// Force-removes every container carrying `label_key=label_val`. Returns count removed.
+pub fn DockerClient.remove_by_label(
+    c: DockerClient,
+    label_key: str,
+    label_val: str,
+) -> u64 needs { std.sys.Net } {
+    let list_res = try c.list_containers(true, ["$label_key=$label_val"])
+    let .Ok(containers) = list_res else { return 0u64 }
+    let removed: u64 = 0u64
+    for ctr in containers {
+        if (try c.remove_container(ctr.id, DockerRemoveOptions.force_all())) is .Ok(_) {
+            removed += 1u64
+        }
+    }
+    removed
+}

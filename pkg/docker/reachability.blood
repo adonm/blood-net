@@ -1,0 +1,261 @@
+/// Container-to-host networking, engine detection (Docker vs Podman), TLS CA env injection,
+/// TCP readiness probing, and ephemeral host port reservation.
+namespace docker
+
+/// Detected container engine family.
+@derive(Copy, Eq, Show)
+pub enum ContainerEngineKind {
+    Docker,
+    Podman,
+    Unknown,
+}
+
+/// Parsed subset of `GET /{api_version}/info` and `GET /{api_version}/version`.
+@derive(Eq, Show)
+pub struct DockerDaemonInfo {
+    pub engine: ContainerEngineKind,
+    pub server_version: str,
+    pub os_type: str,
+}
+
+/// Resolved container-to-host connectivity details so launched containers can call back into the host emulator.
+@derive(Eq, Show)
+pub struct ContainerHostReachability {
+    pub engine: ContainerEngineKind,
+    pub host_alias: str,
+    pub extra_hosts: Vec<str>,
+    pub ca_host_path: str,
+    pub ca_container_path: str,
+}
+
+/// Classifies the daemon engine from `/version` and `/info` payload text.
+pub fn classify_engine_from_daemon_json(version_json: str, info_json: str) -> ContainerEngineKind {
+    let v_low = ascii_lower(version_json)
+    let i_low = ascii_lower(info_json)
+    if v_low.contains("podman") || i_low.contains("podman") || v_low.contains("conmon") || v_low.contains("libpod") {
+        return .Podman
+    }
+    if v_low.contains("docker") || i_low.contains("docker") || v_low.contains("containerd") || v_low.contains("moby") {
+        return .Docker
+    }
+    .Unknown
+}
+
+/// Queries the daemon for engine family and version.
+pub fn DockerClient.daemon_info(c: DockerClient) -> DockerDaemonInfo needs { std.sys.Net } {
+    let ver_str = match try c.request("GET", "/${c.api_version}/version", [], "") {
+        .Ok(r) if r.status == 200u16 => std.text.from_utf8_lossy(r.body),
+        _ => "",
+    }
+    let info_str = match try c.request("GET", "/${c.api_version}/info", [], "") {
+        .Ok(r) if r.status == 200u16 => std.text.from_utf8_lossy(r.body),
+        _ => "",
+    }
+    let engine = classify_engine_from_daemon_json(ver_str, info_str)
+    let info_val = parse_json_str(info_str)
+    let server_version = match info_val {
+        .Some(v) => json_str(v, "ServerVersion") ?? "",
+        .None => "",
+    }
+    let os_type = match info_val {
+        .Some(v) => json_str(v, "OSType") ?? "linux",
+        .None => "linux",
+    }
+    DockerDaemonInfo { engine, server_version, os_type }
+}
+
+/// Computes container-to-host reachability settings (host alias + `ExtraHosts`) for Docker or Podman.
+pub fn build_host_reachability(
+    engine: ContainerEngineKind,
+    override_alias: str = "",
+    ca_host_path: str = "",
+) -> ContainerHostReachability {
+    let alias = if !override_alias.trim().is_empty() {
+        override_alias.trim()
+    } else {
+        match engine {
+            .Podman => "host.containers.internal",
+            .Docker => "host.docker.internal",
+            .Unknown => "host.docker.internal",
+        }
+    }
+    let extra_hosts: Vec<str> = match engine {
+        // Podman provides host.containers.internal natively and supports host-gateway for host.docker.internal.
+        .Podman => ["host.docker.internal:host-gateway"],
+        .Docker => ["host.docker.internal:host-gateway", "host.containers.internal:host-gateway"],
+        .Unknown => ["host.docker.internal:host-gateway", "host.containers.internal:host-gateway"],
+    }
+    ContainerHostReachability {
+        engine,
+        host_alias: alias,
+        extra_hosts,
+        ca_host_path: ca_host_path.clone(),
+        ca_container_path: if ca_host_path.is_empty() { "" } else { "/etc/blood/ca.pem" },
+    }
+}
+
+/// Detects the engine on `client` and resolves container-to-host reachability.
+pub fn resolve_host_reachability(
+    client: DockerClient,
+    override_alias: str = "",
+    ca_host_path: str = "",
+) -> ContainerHostReachability needs { std.sys.Net } {
+    let info = client.daemon_info()
+    build_host_reachability(info.engine, override_alias, ca_host_path)
+}
+
+/// Rewrites a loopback endpoint URL (`http://localhost:4566`, `https://127.0.0.1:4566`, `http://0.0.0.0:4566`)
+/// so a process inside a container can reach the host gateway via `host_alias`.
+pub fn rewrite_endpoint_for_container(base_url: str, host_alias: str) -> str {
+    let trimmed = base_url.trim()
+    if trimmed.is_empty() || host_alias.trim().is_empty() {
+        return trimmed
+    }
+    let alias = host_alias.trim()
+    let scheme_idx = trimmed.find("://") catch { std.NotFound { .. } => return trimmed }
+    let scheme = trimmed[0u64..scheme_idx].clone()
+    let rest = trimmed[scheme_idx + 3u64..trimmed.len()].clone()
+    let slash_idx = rest.find("/") catch { std.NotFound { .. } => rest.len() }
+    let authority = rest[0u64..slash_idx].clone()
+    let tail = if slash_idx < rest.len() { rest[slash_idx..rest.len()].clone() } else { "" }
+
+    let (host_part, port_suffix) = match try authority.find(":") {
+        .Ok(c) => (authority[0u64..c].clone(), authority[c..authority.len()].clone()),
+        .Err(_) => (authority.clone(), ""),
+    }
+    let low_host = ascii_lower(host_part)
+    if low_host == "localhost" || low_host == "127.0.0.1" || low_host == "0.0.0.0" || low_host == "[::1]" || low_host == "::1" {
+        return "$scheme://$alias$port_suffix$tail"
+    }
+    trimmed
+}
+
+/// Returns standard CA bundle environment variables pointing to `ca_container_path`.
+pub fn container_ca_env(ca_container_path: str) -> Vec<str> {
+    if ca_container_path.is_empty() {
+        return []
+    }
+    [
+        "AWS_CA_BUNDLE=$ca_container_path",
+        "SSL_CERT_FILE=$ca_container_path",
+        "REQUESTS_CA_BUNDLE=$ca_container_path",
+        "NODE_EXTRA_CA_CERTS=$ca_container_path",
+        "CURL_CA_BUNDLE=$ca_container_path",
+    ]
+}
+
+/// Returns standard AWS SDK environment variables targeting a local AWS emulator from inside a container.
+pub fn build_container_aws_env(
+    reach: ContainerHostReachability,
+    base_url: str,
+    aws_region: str,
+    access_key: str = "test",
+    secret_key: str = "test",
+    session_token: str = "",
+) -> Vec<str> {
+    let container_endpoint = rewrite_endpoint_for_container(base_url, reach.host_alias)
+    let env: Vec<str> = [
+        "AWS_ENDPOINT_URL=$container_endpoint",
+        "AWS_ENDPOINT_URL_S3=$container_endpoint",
+        "AWS_DEFAULT_REGION=$aws_region",
+        "AWS_REGION=$aws_region",
+        "AWS_ACCESS_KEY_ID=$access_key",
+        "AWS_SECRET_ACCESS_KEY=$secret_key",
+        "AWS_EC2_METADATA_DISABLED=true",
+    ]
+    if !session_token.is_empty() {
+        env.push("AWS_SESSION_TOKEN=$session_token")
+    }
+    if !reach.ca_container_path.is_empty() {
+        for kv in container_ca_env(reach.ca_container_path) {
+            env.push(kv.clone())
+        }
+    }
+    env
+}
+
+/// Appends container-to-host `ExtraHosts` and optional read-only CA bundle mount onto `spec`.
+pub fn apply_reachability_to_spec(mut spec: DockerContainerSpec, reach: ContainerHostReachability) {
+    for eh in reach.extra_hosts {
+        if !spec.extra_hosts.contains(eh) {
+            spec.extra_hosts.push(eh.clone())
+        }
+    }
+    if !reach.ca_host_path.is_empty() && !reach.ca_container_path.is_empty() {
+        let bind = "${reach.ca_host_path}:${reach.ca_container_path}:ro"
+        if !spec.binds.contains(bind) {
+            spec.binds.push(bind)
+        }
+    }
+}
+
+/// Attempts a single TCP connection to `host_ip:port`.
+pub fn probe_tcp_once(host_ip: str, port: u16) -> bool needs { std.sys.Net } {
+    let addr_res = try parse_tcp_endpoint("tcp://$host_ip:$port")
+    let .Ok(addr) = addr_res else { return false }
+    let fd_res = try std.sys.Net.connect(addr, .Some(std.os.Timespec { sec: 1i64, nsec: 0i64 }))
+    match fd_res {
+        .Ok(fd) => {
+            std.sys.Net.close_quiet(move fd)
+            true
+        },
+        .Err(_) => false,
+    }
+}
+
+/// Polls `host_ip:port` via TCP connect until reachable or attempts are exhausted.
+pub fn wait_tcp_ready(
+    host_ip: str,
+    port: u16,
+    max_attempts: u64 = 120u64,
+    sleep_ms: u64 = 100u64,
+) -> bool needs { std.sys.Net, std.sys.Clock } {
+    for _ in 0u64..max_attempts {
+        if probe_tcp_once(host_ip, port) {
+            return true
+        }
+        std.sys.Clock.sleep(std.time.Duration { ns: sleep_ms.to_i64() * 1_000_000i64 })
+    }
+    false
+}
+
+/// Allocates a currently-unused ephemeral TCP port on `127.0.0.1` by binding port 0 and closing it.
+/// Useful for protocols like Kafka/Redpanda where the container must know its advertised host port up front.
+pub fn allocate_ephemeral_host_port() -> Option<u16> needs { std.sys.Net } {
+    let addr = std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr { addr: 0x7F00_0001u32 }, port: 0u16 }
+    let opts = std.sys.ListenOptions {
+        reuse_addr: true,
+        reuse_port: false,
+        v6_only: .None,
+        backlog: 16i32,
+    }
+    let fd_res = try std.sys.Net.listen(addr, opts)
+    let .Ok(fd) = fd_res else { return .None }
+    let port_res = try std.sys.Net.local_port(fd)
+    std.sys.Net.close_quiet(move fd)
+    match port_res {
+        .Ok(p) if p > 0u16 => .Some(p),
+        _ => .None,
+    }
+}
+
+/// Normalizes short Docker Hub image references (`redis:7`, `valkey/valkey:8-alpine`) to fully qualified
+/// `docker.io/...` references when needed for rootless Podman pulls.
+pub fn qualify_dockerhub_image(image: str) -> str {
+    let trimmed = image.trim()
+    if trimmed.is_empty() {
+        return trimmed
+    }
+    let slash_res = try trimmed.find("/")
+    match slash_res {
+        .Err(_) => "docker.io/library/$trimmed",
+        .Ok(idx) => {
+            let first = trimmed[0u64..idx].clone()
+            if first.contains(".") || first.contains(":") || first == "localhost" {
+                trimmed
+            } else {
+                "docker.io/$trimmed"
+            }
+        },
+    }
+}

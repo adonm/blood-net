@@ -1,0 +1,94 @@
+/// Pure-Blood HTTP/1.1 client over TCP for container RIE invocation, reverse proxying, and health checks.
+namespace docker
+
+/// Builds a wire-level HTTP/1.1 request with arbitrary extra headers.
+pub fn build_http_request_with_headers(
+    method: str,
+    path: str,
+    host: str,
+    headers: Vec<(str, str)>,
+    body: [u8],
+) -> Vec<u8> {
+    let buf = std.bytes.Bytes.with_capacity(256u64 + body.len())
+    buf.push_str(method)
+    buf.push_str(" ")
+    buf.push_str(if path.is_empty() { "/" } else { path })
+    buf.push_str(" HTTP/1.1\r\n")
+    let has_host = false
+    let has_conn = false
+    let has_cl = false
+    for h in headers {
+        let low = ascii_lower(h.0)
+        if low == "host" { has_host = true }
+        if low == "connection" { has_conn = true }
+        if low == "content-length" { has_cl = true }
+        if low == "transfer-encoding" { continue }
+        buf.push_str(h.0)
+        buf.push_str(": ")
+        buf.push_str(h.1)
+        buf.push_str("\r\n")
+    }
+    if !has_host {
+        buf.push_str("Host: ")
+        buf.push_str(host)
+        buf.push_str("\r\n")
+    }
+    if !has_conn {
+        buf.push_str("Connection: close\r\n")
+    }
+    if !has_cl && (body.len() > 0u64 || method == "POST" || method == "PUT" || method == "PATCH") {
+        buf.push_str("Content-Length: ")
+        buf.push_u64(body.len())
+        buf.push_str("\r\n")
+    }
+    buf.push_str("\r\n")
+    if body.len() > 0u64 {
+        buf.push_bytes(body)
+    }
+    std.bytes.Bytes.into_vec(move buf)
+}
+
+/// Sends an HTTP/1.1 request to `host:port` over TCP and returns the parsed response.
+pub fn http_request_tcp(
+    host: str,
+    port: u16,
+    method: str,
+    path: str,
+    headers: Vec<(str, str)>,
+    body: [u8],
+) -> DockerHttpResponse needs { std.sys.Net } fails { DockerError } {
+    let endpoint = "tcp://$host:$port"
+    let addr = parse_tcp_endpoint(endpoint)?
+    let host_hdr = if port == 80u16 { host.clone() } else { "$host:$port" }
+    let wire = build_http_request_with_headers(method, path, host_hdr, headers, body)
+    let fd = std.sys.Net.connect(addr, .None) catch {
+        e => fail DockerError.Io("http tcp connect $host:$port: $e"),
+    }
+    docker_exchange_fd(move fd, wire)?
+}
+
+/// Sends an HTTP/1.1 GET probe to `host:port` and returns true when status is in `[200, 399]` (or `401` if auth-gated).
+pub fn probe_http_once(host: str, port: u16, path: str) -> bool needs { std.sys.Net } {
+    let res = try http_request_tcp(host, port, "GET", path, [], [])
+    match res {
+        .Ok(resp) => (resp.status >= 200u16 && resp.status < 400u16) || resp.status == 401u16,
+        .Err(_) => false,
+    }
+}
+
+/// Polls an HTTP endpoint until it returns a ready status or attempts are exhausted.
+pub fn wait_http_ready(
+    host: str,
+    port: u16,
+    path: str,
+    max_attempts: u64 = 120u64,
+    sleep_ms: u64 = 100u64,
+) -> bool needs { std.sys.Net, std.sys.Clock } {
+    for _ in 0u64..max_attempts {
+        if probe_http_once(host, port, path) {
+            return true
+        }
+        std.sys.Clock.sleep(std.time.Duration { ns: sleep_ms.to_i64() * 1_000_000i64 })
+    }
+    false
+}

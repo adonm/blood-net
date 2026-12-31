@@ -1,0 +1,910 @@
+/// Pure-Blood Docker and Podman Engine HTTP/1.1 client over Unix domain sockets and TCP (`std.sys.Unix` + `std.sys.Net`).
+namespace docker
+
+/// Typed errors returned by [[DockerClient]] and wire codecs.
+@derive(Eq, Show)
+pub enum DockerError {
+    Io(str),
+    Http(u16, str),
+    Protocol(str),
+    InvalidEndpoint(str),
+}
+
+/// Wire-level HTTP/1.1 request fields sent to the Docker/Podman Engine API.
+@derive(Eq, Show)
+pub struct DockerHttpRequest {
+    pub method: str,
+    pub path: str,
+    pub host: str,
+    pub body: Vec<u8>,
+    pub content_type: str,
+}
+
+/// Parsed HTTP/1.1 response from the Docker/Podman Engine API.
+@derive(Eq, Show)
+pub struct DockerHttpResponse {
+    pub status: u16,
+    pub headers: Vec<(str, str)>,
+    pub body: Vec<u8>,
+}
+
+/// Host port binding for a container port (e.g. `"5432/tcp"` -> `"127.0.0.1":"0"`).
+@derive(Eq, Show)
+pub struct DockerPortBinding {
+    pub container_port: str,
+    pub host_ip: str,
+    pub host_port: str,
+}
+
+/// Container creation specification sent to `POST /containers/create`.
+@derive(Eq, Show)
+pub struct DockerContainerSpec {
+    pub image: str,
+    pub entrypoint: Vec<str> = [],
+    pub cmd: Vec<str> = [],
+    pub env: Vec<str> = [],
+    pub binds: Vec<str> = [],
+    pub working_dir: str = "",
+    pub user: str = "",
+    pub memory_bytes: i64 = 0i64,
+    pub shm_size_bytes: i64 = 0i64,
+    pub port_bindings: Vec<DockerPortBinding> = [],
+    pub extra_hosts: Vec<str> = [],
+    pub network_mode: str = "",
+    pub labels: Map<str, str> = Map.new(),
+    pub auto_remove: bool = false,
+}
+
+/// Constructs a minimal [[DockerContainerSpec]] for `image` with empty defaults.
+pub fn DockerContainerSpec.basic(image: str) -> DockerContainerSpec {
+    DockerContainerSpec {
+        image: image.clone(),
+        entrypoint: [],
+        cmd: [],
+        env: [],
+        binds: [],
+        working_dir: "",
+        user: "",
+        memory_bytes: 0i64,
+        shm_size_bytes: 0i64,
+        port_bindings: [],
+        extra_hosts: [],
+        network_mode: "",
+        labels: Map.new(),
+        auto_remove: false,
+    }
+}
+
+/// Options controlling `DELETE /containers/{id}`.
+@derive(Copy, Eq, Show)
+pub struct DockerRemoveOptions {
+    pub force: bool,
+    pub remove_volumes: bool,
+}
+
+pub fn DockerRemoveOptions.force_all() -> DockerRemoveOptions {
+    DockerRemoveOptions { force: true, remove_volumes: true }
+}
+
+/// Parsed result of `POST /containers/{id}/wait`.
+@derive(Eq, Show)
+pub struct DockerWaitResult {
+    pub status_code: i64,
+    pub error_message: Option<str>,
+}
+
+/// Parsed subset of `GET /containers/{id}/json` needed for runtime status and mapped host ports.
+@derive(Eq, Show)
+pub struct DockerInspectInfo {
+    pub id: str,
+    pub running: bool,
+    pub exit_code: i64,
+    pub mapped_ports: Map<str, u16>,
+}
+
+/// Output and exit status of a synchronous `docker exec` invocation.
+@derive(Eq, Show)
+pub struct DockerExecResult {
+    pub exit_code: i64,
+    pub stdout: str,
+    pub stderr: str,
+}
+
+/// Environment inputs used to order candidate Docker/Podman socket endpoints.
+@derive(Eq, Show)
+pub struct DockerSocketEnv {
+    pub configured: str,
+    pub docker_host: str,
+    pub xdg_runtime_dir: str,
+}
+
+/// Pure-Blood Docker/Podman Engine API client speaking HTTP/1.1 over AF_UNIX or TCP.
+@derive(Eq, Show)
+pub struct DockerClient {
+    pub endpoint: str,
+    pub api_version: str,
+}
+
+pub fn DockerClient.new(endpoint: str = "/var/run/docker.sock") -> DockerClient {
+    DockerClient {
+        endpoint: endpoint.clone(),
+        api_version: "v1.43",
+    }
+}
+
+/// Percent-encodes a query or path parameter component (RFC 3986 unreserved set).
+pub fn url_encode_component(s: str) -> str {
+    let out = ""
+    std.enc.push_percent(mut out, s, std.enc.PercentSet.Component)
+    out
+}
+
+/// Builds an ordered, deduplicated list of candidate Docker/Podman daemon endpoints.
+pub fn docker_socket_candidates(env: DockerSocketEnv) -> Vec<str> {
+    let out: Vec<str> = []
+    let default_sock = "/var/run/docker.sock"
+    let cfg = env.configured.trim()
+    let dh = env.docker_host.trim()
+    let xdg = env.xdg_runtime_dir.trim()
+
+    // Honor an explicit non-default socket/TCP endpoint strictly without falling back to another daemon.
+    if !cfg.is_empty() && cfg != default_sock {
+        out.push(cfg)
+        return out
+    }
+    if !dh.is_empty() {
+        push_unique_str(mut out, dh)
+    }
+    if !xdg.is_empty() {
+        push_unique_str(mut out, "$xdg/podman/podman.sock")
+    }
+    push_unique_str(mut out, default_sock)
+    push_unique_str(mut out, "/run/podman/podman.sock")
+    out
+}
+
+priv fn push_unique_str(mut dst: Vec<str>, val: str) {
+    if val.is_empty() || dst.contains(val) {
+        return
+    }
+    dst.push(val.clone())
+}
+
+/// Builds a wire-level HTTP/1.1 request for the Docker/Podman Engine API.
+pub fn build_http_request(req: DockerHttpRequest) -> Vec<u8> {
+    let buf = std.bytes.Bytes.with_capacity(256u64 + req.body.len())
+    buf.push_str(req.method)
+    buf.push_str(" ")
+    buf.push_str(req.path)
+    buf.push_str(" HTTP/1.1\r\nHost: ")
+    buf.push_str(req.host)
+    buf.push_str("\r\nUser-Agent: blood-docker/0.1\r\nConnection: close\r\n")
+    if !req.content_type.is_empty() {
+        buf.push_str("Content-Type: ")
+        buf.push_str(req.content_type)
+        buf.push_str("\r\n")
+    }
+    if req.body.len() > 0u64 || req.method == "POST" || req.method == "PUT" {
+        buf.push_str("Content-Length: ")
+        buf.push_u64(req.body.len())
+        buf.push_str("\r\n")
+    }
+    buf.push_str("\r\n")
+    if req.body.len() > 0u64 {
+        buf.push_bytes(req.body)
+    }
+    std.bytes.Bytes.into_vec(move buf)
+}
+
+priv fn find_crlf_crlf(raw: [u8]) -> Option<u64> {
+    if raw.len() < 4u64 {
+        return .None
+    }
+    let limit = raw.len() - 3u64
+    for i in 0..limit {
+        if raw[i] == '\r' && raw[i + 1u64] == '\n' && raw[i + 2u64] == '\r' && raw[i + 3u64] == '\n' {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn find_crlf_from(raw: [u8], start: u64) -> Option<u64> {
+    if raw.len() < start + 2u64 {
+        return .None
+    }
+    let limit = raw.len() - 1u64
+    for i in start..limit {
+        if raw[i] == '\r' && raw[i + 1u64] == '\n' {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn parse_hex_u64(s: str) -> Option<u64> {
+    let trimmed = s.trim()
+    if trimmed.is_empty() {
+        return .None
+    }
+    let acc: u64 = 0u64
+    for i in 0..trimmed.len() {
+        let b = trimmed.byte(i)
+        if b == ';' {
+            break
+        }
+        let digit: u64 = if b >= '0' && b <= '9' {
+            (b - '0').to_u64()
+        } else if b >= 'a' && b <= 'f' {
+            (b - 'a').to_u64() + 10u64
+        } else if b >= 'A' && b <= 'F' {
+            (b - 'A').to_u64() + 10u64
+        } else {
+            return .None
+        }
+        if acc > 0x0FFF_FFFF_FFFF_FFFFu64 {
+            return .None
+        }
+        acc = (acc << 4u64) | digit
+    }
+    .Some(acc)
+}
+
+/// Decodes an HTTP/1.1 `Transfer-Encoding: chunked` body.
+pub fn decode_chunked_body(raw: [u8]) -> Vec<u8> fails { DockerError } {
+    let out = std.bytes.Bytes.new()
+    let pos: u64 = 0u64
+    while pos < raw.len() {
+        let .Some(line_end) = find_crlf_from(raw, pos) else {
+            fail DockerError.Protocol("chunked encoding missing CRLF after size")
+        }
+        let size_slice = raw[pos..line_end]
+        let size_str = std.text.from_utf8_slice(size_slice) catch {
+            _ => fail DockerError.Protocol("non-UTF8 chunk size"),
+        }
+        let .Some(chunk_len) = parse_hex_u64(size_str) else {
+            fail DockerError.Protocol("invalid hex chunk size: $size_str")
+        }
+        pos = line_end + 2u64
+        if chunk_len == 0u64 {
+            break
+        }
+        if pos + chunk_len > raw.len() {
+            fail DockerError.Protocol("truncated chunked body")
+        }
+        out.push_bytes(raw[pos..pos + chunk_len])
+        pos += chunk_len
+        if pos + 2u64 <= raw.len() && raw[pos] == '\r' && raw[pos + 1u64] == '\n' {
+            pos += 2u64
+        }
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Parses a raw HTTP/1.1 response from the Docker/Podman Engine API (supports `Content-Length`,
+/// `Transfer-Encoding: chunked`, and `101 UPGRADED` raw stream responses).
+pub fn parse_http_response(raw: [u8]) -> DockerHttpResponse fails { DockerError } {
+    let .Some(hdr_end) = find_crlf_crlf(raw) else {
+        fail DockerError.Protocol("incomplete HTTP response from Docker daemon")
+    }
+    let head_str = std.text.from_utf8_slice(raw[0..hdr_end]) catch {
+        _ => fail DockerError.Protocol("non-UTF8 HTTP response headers"),
+    }
+    let lines = head_str.split("\r\n")
+    if lines.is_empty() {
+        fail DockerError.Protocol("empty HTTP status line")
+    }
+    let status_parts = lines[0u64].split(" ")
+    if status_parts.len() < 2u64 || !status_parts[0u64].starts_with("HTTP/") {
+        fail DockerError.Protocol("malformed HTTP status line: ${lines[0u64]}")
+    }
+    let status_u64 = std.num.parse_u64(status_parts[1u64]) catch {
+        _ => fail DockerError.Protocol("invalid HTTP status code: ${status_parts[1u64]}"),
+    }
+
+    let headers: Vec<(str, str)> = []
+    let is_chunked = false
+    let content_len: Option<u64> = .None
+    for idx in 1..lines.len() {
+        let line = lines[idx]
+        if line.is_empty() {
+            continue
+        }
+        let colon = line.find(":") catch { std.NotFound { .. } => continue }
+        let name = line[0..colon].trim()
+        let value = line[colon + 1u64..line.len()].trim()
+        if eq_ascii_ci(name, "transfer-encoding") && ascii_lower(value).contains("chunked") {
+            is_chunked = true
+        } else if eq_ascii_ci(name, "content-length") {
+            let cl_opt: Option<u64> = try std.num.parse_u64(value)
+            if cl_opt is .Some(cl) {
+                content_len = .Some(cl)
+            }
+        }
+        headers.push((name, value))
+    }
+
+    let body_start = hdr_end + 4u64
+    let raw_body = raw[body_start..raw.len()]
+    let body: Vec<u8> = if is_chunked {
+        decode_chunked_body(raw_body)?
+    } else if content_len is .Some(cl) {
+        let take = if cl < raw_body.len() { cl } else { raw_body.len() }
+        let b = std.bytes.Bytes.with_capacity(take)
+        b.push_bytes(raw_body[0..take])
+        std.bytes.Bytes.into_vec(move b)
+    } else {
+        let b = std.bytes.Bytes.with_capacity(raw_body.len())
+        b.push_bytes(raw_body)
+        std.bytes.Bytes.into_vec(move b)
+    }
+
+    DockerHttpResponse {
+        status: status_u64.to_u16(),
+        headers,
+        body,
+    }
+}
+
+/// Builds the Docker Engine `POST /containers/create` JSON payload.
+pub fn build_create_container_body(spec: DockerContainerSpec) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("Image", spec.image)
+    if !spec.entrypoint.is_empty() {
+        w.key("Entrypoint")
+        write_str_list(mut w, spec.entrypoint)
+    }
+    if !spec.cmd.is_empty() {
+        w.key("Cmd")
+        write_str_list(mut w, spec.cmd)
+    }
+    if !spec.env.is_empty() {
+        w.key("Env")
+        write_str_list(mut w, spec.env)
+    }
+    if !spec.working_dir.is_empty() {
+        w.field_str("WorkingDir", spec.working_dir)
+    }
+    if !spec.user.is_empty() {
+        w.field_str("User", spec.user)
+    }
+    if !spec.labels.is_empty() {
+        w.key("Labels")
+        write_str_map(mut w, spec.labels)
+    }
+    if !spec.port_bindings.is_empty() {
+        w.key("ExposedPorts")
+        w.begin_object()
+        for pb in spec.port_bindings {
+            w.key(pb.container_port)
+            w.begin_object()
+            w.end_object()
+        }
+        w.end_object()
+    }
+    w.field_bool("AttachStdout", true)
+    w.field_bool("AttachStderr", true)
+    w.key("HostConfig")
+    w.begin_object()
+    if !spec.binds.is_empty() {
+        w.key("Binds")
+        write_str_list(mut w, spec.binds)
+    }
+    if !spec.extra_hosts.is_empty() {
+        w.key("ExtraHosts")
+        write_str_list(mut w, spec.extra_hosts)
+    }
+    if !spec.network_mode.is_empty() {
+        w.field_str("NetworkMode", spec.network_mode)
+    }
+    if spec.memory_bytes > 0i64 {
+        w.field_i64("Memory", spec.memory_bytes)
+    }
+    if spec.shm_size_bytes > 0i64 {
+        w.field_i64("ShmSize", spec.shm_size_bytes)
+    }
+    if spec.auto_remove {
+        w.field_bool("AutoRemove", true)
+    }
+    if !spec.port_bindings.is_empty() {
+        w.key("PortBindings")
+        w.begin_object()
+        for pb in spec.port_bindings {
+            w.key(pb.container_port)
+            w.begin_array()
+            w.begin_object()
+            w.field_str("HostIp", pb.host_ip)
+            w.field_str("HostPort", pb.host_port)
+            w.end_object()
+            w.end_array()
+        }
+        w.end_object()
+    }
+    w.end_object()
+    w.end_object()
+    w.finish()
+}
+
+/// Parses `Id` from a Docker `POST /containers/create` or `POST /containers/{id}/exec` JSON response.
+pub fn parse_create_container_id(body: [u8]) -> str fails { DockerError } {
+    let .Some(v) = parse_json(body) else {
+        fail DockerError.Protocol("invalid JSON from create container")
+    }
+    let .Some(id) = json_str(v, "Id") else {
+        fail DockerError.Protocol("missing Id field in create container response")
+    }
+    if id.is_empty() {
+        fail DockerError.Protocol("empty container Id")
+    }
+    id
+}
+
+/// Parses `StatusCode` and optional `Error.Message` from `POST /containers/{id}/wait`.
+pub fn parse_wait_response(body: [u8]) -> DockerWaitResult fails { DockerError } {
+    let .Some(v) = parse_json(body) else {
+        fail DockerError.Protocol("invalid JSON from wait container")
+    }
+    let status_code = json_i64(v, "StatusCode") ?? -1i64
+    let err_msg: Option<str> = if json_get(v, "Error") is .Some(err_obj) {
+        json_str(err_obj, "Message")
+    } else {
+        .None
+    }
+    DockerWaitResult {
+        status_code,
+        error_message: err_msg,
+    }
+}
+
+/// Parses `GET /containers/{id}/json` into running state, exit code, and mapped host ports.
+pub fn parse_inspect_container(body: [u8]) -> DockerInspectInfo fails { DockerError } {
+    let .Some(v) = parse_json(body) else {
+        fail DockerError.Protocol("invalid JSON from inspect container")
+    }
+    let id = json_str_or(v, "Id", "")
+    let running = false
+    let exit_code: i64 = 0i64
+    if json_get(v, "State") is .Some(st) {
+        running = json_bool(st, "Running") ?? false
+        exit_code = json_i64(st, "ExitCode") ?? 0i64
+    }
+    let mapped: Map<str, u16> = Map.new()
+    if json_get(v, "NetworkSettings") is .Some(ns) {
+        if json_get(ns, "Ports") is .Some(ports_obj) {
+            for entry in json_entries(ports_obj) {
+                if extract_first_host_port(entry.1) is .Some(hp) {
+                    mapped.insert(entry.0.clone(), hp)
+                }
+            }
+        }
+    }
+    DockerInspectInfo {
+        id,
+        running,
+        exit_code,
+        mapped_ports: mapped,
+    }
+}
+
+priv fn extract_first_host_port(val: std.json.Value) -> Option<u16> {
+    match val {
+        .List { items } => {
+            if items.len() == 0u64 {
+                return .None
+            }
+            let first = items[0u64].clone()
+            let .Some(hp_str) = json_str(first, "HostPort") else {
+                return .None
+            }
+            try std.num.parse_u16(hp_str.trim())
+        },
+        _ => .None,
+    }
+}
+
+/// Parses `ExitCode` from `GET /exec/{id}/json`.
+pub fn parse_exec_exit_code(body: [u8]) -> i64 fails { DockerError } {
+    let .Some(v) = parse_json(body) else {
+        fail DockerError.Protocol("invalid JSON from inspect exec")
+    }
+    json_i64(v, "ExitCode") ?? -1i64
+}
+
+/// Demultiplexes Docker's 8-byte framed stdout/stderr log stream into `(stdout, stderr)`.
+/// Falls back cleanly to plain UTF-8 stdout when payload is unframed (TTY mode).
+pub fn strip_docker_stream_headers(raw: [u8]) -> (str, str) {
+    if raw.len() == 0u64 {
+        return ("", "")
+    }
+    let looks_framed = raw.len() >= 8u64
+        && (raw[0u64] == 1u8 || raw[0u64] == 2u8)
+        && raw[1u64] == 0u8
+        && raw[2u64] == 0u8
+        && raw[3u64] == 0u8
+    if !looks_framed {
+        let plain = std.text.from_utf8_lossy(raw)
+        return (plain, "")
+    }
+    let out_buf = std.bytes.Bytes.new()
+    let err_buf = std.bytes.Bytes.new()
+    let pos: u64 = 0u64
+    while pos + 8u64 <= raw.len() {
+        let stream_type = raw[pos]
+        let frame_len: u64 = (raw[pos + 4u64].to_u64() << 24u64)
+            | (raw[pos + 5u64].to_u64() << 16u64)
+            | (raw[pos + 6u64].to_u64() << 8u64)
+            | raw[pos + 7u64].to_u64()
+        pos += 8u64
+        if pos + frame_len > raw.len() {
+            break
+        }
+        if stream_type == 2u8 {
+            err_buf.push_bytes(raw[pos..pos + frame_len])
+        } else {
+            out_buf.push_bytes(raw[pos..pos + frame_len])
+        }
+        pos += frame_len
+    }
+    let stdout_str = std.bytes.Bytes.into_str_lossy(move out_buf)
+    let stderr_str = std.bytes.Bytes.into_str_lossy(move err_buf)
+    (stdout_str, stderr_str)
+}
+
+/// Parses an IPv4 `host:port` string into a `std.sys.SocketAddr` (supports `localhost`).
+pub fn parse_tcp_endpoint(endpoint: str) -> std.sys.SocketAddr fails { DockerError } {
+    let rest = if endpoint.starts_with("tcp://") {
+        endpoint[6u64..endpoint.len()].clone()
+    } else if endpoint.starts_with("http://") {
+        endpoint[7u64..endpoint.len()].clone()
+    } else {
+        fail DockerError.InvalidEndpoint("unsupported TCP Docker endpoint: $endpoint")
+    }
+    let slash = rest.find("/") catch { std.NotFound { .. } => rest.len() }
+    let host_port = rest[0..slash].clone()
+    let colon = host_port.find(":") catch {
+        _ => fail DockerError.InvalidEndpoint("missing port in Docker endpoint: $endpoint"),
+    }
+    let host = host_port[0..colon].clone()
+    let port_str = host_port[colon + 1u64..host_port.len()].clone()
+    let port_u64 = std.num.parse_u64(port_str) catch {
+        _ => fail DockerError.InvalidEndpoint("invalid port in Docker endpoint: $endpoint"),
+    }
+    if port_u64 == 0u64 || port_u64 > 65535u64 {
+        fail DockerError.InvalidEndpoint("port out of range: $endpoint")
+    }
+    let ip: std.sys.Ipv4Addr = if host == "localhost" {
+        std.sys.Ipv4Addr.LOCALHOST
+    } else {
+        let octets = host.split(".")
+        if octets.len() != 4u64 {
+            fail DockerError.InvalidEndpoint("expected IPv4 address or localhost: $endpoint")
+        }
+        let a = std.num.parse_u64(octets[0u64]) catch { _ => fail DockerError.InvalidEndpoint("bad IPv4: $endpoint") }
+        let b = std.num.parse_u64(octets[1u64]) catch { _ => fail DockerError.InvalidEndpoint("bad IPv4: $endpoint") }
+        let c = std.num.parse_u64(octets[2u64]) catch { _ => fail DockerError.InvalidEndpoint("bad IPv4: $endpoint") }
+        let d = std.num.parse_u64(octets[3u64]) catch { _ => fail DockerError.InvalidEndpoint("bad IPv4: $endpoint") }
+        if a > 255u64 || b > 255u64 || c > 255u64 || d > 255u64 {
+            fail DockerError.InvalidEndpoint("IPv4 octet out of range: $endpoint")
+        }
+        std.sys.Ipv4Addr { addr: (a.to_u32() << 24u32) | (b.to_u32() << 16u32) | (c.to_u32() << 8u32) | d.to_u32() }
+    }
+    std.sys.SocketAddr.v4(ip, port_u64.to_u16())
+}
+
+/// Normalizes a Unix socket endpoint (strips optional `unix://` prefix).
+pub fn normalize_unix_socket_path(endpoint: str) -> str fails { DockerError } {
+    let sock = if endpoint.starts_with("unix://") {
+        endpoint[7u64..endpoint.len()].clone()
+    } else {
+        endpoint.clone()
+    }
+    if sock.is_empty() {
+        fail DockerError.InvalidEndpoint("empty Docker Unix socket path")
+    }
+    sock
+}
+
+priv fn docker_exchange_fd(
+    move fd: std.os.Fd,
+    req_bytes: [u8],
+) -> DockerHttpResponse needs { std.sys.Net } fails { DockerError } {
+    defer std.sys.Net.close_quiet(move fd)
+    std.sys.Net.send(fd, req_bytes) catch {
+        e => fail DockerError.Io("docker send failed: $e"),
+    }
+    let rx = std.bytes.Bytes.with_capacity(4096u64)
+    loop {
+        let n = std.sys.Net.recv_upto(fd, mut rx, 65536u64) catch {
+            e => fail DockerError.Io("docker recv failed: $e"),
+        }
+        if n == 0u64 {
+            break
+        }
+        if rx.len() > 67_108_864u64 {
+            fail DockerError.Protocol("docker response exceeded 64 MiB limit")
+        }
+    }
+    parse_http_response(rx.view_of())?
+}
+
+/// Sends an HTTP/1.1 request to the Docker/Podman Engine API over AF_UNIX or TCP.
+pub fn DockerClient.request(
+    c: DockerClient,
+    method: str,
+    path: str,
+    body: [u8],
+    content_type: str,
+) -> DockerHttpResponse needs { std.sys.Net } fails { DockerError } {
+    let is_tcp = c.endpoint.starts_with("tcp://") || c.endpoint.starts_with("http://")
+    let host_hdr = if is_tcp { "localhost" } else { "docker" }
+    let body_vec = std.bytes.Bytes.with_capacity(body.len())
+    body_vec.push_bytes(body)
+    let req_bytes = build_http_request(DockerHttpRequest {
+        method: method.clone(),
+        path: path.clone(),
+        host: host_hdr,
+        body: std.bytes.Bytes.into_vec(move body_vec),
+        content_type: content_type.clone(),
+    })
+    if is_tcp {
+        let addr = parse_tcp_endpoint(c.endpoint)?
+        let fd = std.sys.Net.connect(addr, .None) catch {
+            e => fail DockerError.Io("docker tcp connect ${c.endpoint}: $e"),
+        }
+        return docker_exchange_fd(move fd, req_bytes)?
+    }
+    let sock_path = normalize_unix_socket_path(c.endpoint)?
+    let fd = provide { std.sys.Unix.Live } {
+        std.sys.Unix.connect(sock_path) catch {
+            e => fail DockerError.Io("docker unix connect $sock_path: $e"),
+        }
+    }
+    docker_exchange_fd(move fd, req_bytes)?
+}
+
+/// Probes Docker/Podman daemon liveness via `GET /_ping`.
+pub fn DockerClient.ping(c: DockerClient) -> bool needs { std.sys.Net } {
+    let resp = c.request("GET", "/_ping", [], "") catch {
+        DockerError.Io(_) => return false,
+        DockerError.Http(_, _) => return false,
+        DockerError.Protocol(_) => return false,
+        DockerError.InvalidEndpoint(_) => return false,
+    }
+    resp.status == 200u16
+}
+
+/// Probes an ordered list of candidate endpoints and returns the first responding Docker/Podman client.
+pub fn DockerClient.detect(candidates: Vec<str>) -> Option<DockerClient> needs { std.sys.Net } {
+    for ep in candidates {
+        let c = DockerClient.new(ep)
+        if c.ping() {
+            return .Some(c)
+        }
+    }
+    .None
+}
+
+/// Checks whether a container image exists locally via `GET /{api_version}/images/{image}/json`.
+pub fn DockerClient.image_exists(c: DockerClient, image: str) -> bool needs { std.sys.Net } {
+    let enc = url_encode_component(image)
+    let path = "/${c.api_version}/images/$enc/json"
+    let resp = c.request("GET", path, [], "") catch {
+        DockerError.Io(_) => return false,
+        DockerError.Http(_, _) => return false,
+        DockerError.Protocol(_) => return false,
+        DockerError.InvalidEndpoint(_) => return false,
+    }
+    resp.status == 200u16
+}
+
+/// Pulls a container image via `POST /{api_version}/images/create?fromImage=...`.
+pub fn DockerClient.pull_image(c: DockerClient, image: str) needs { std.sys.Net } fails { DockerError } {
+    let enc = url_encode_component(image)
+    let path = "/${c.api_version}/images/create?fromImage=$enc"
+    let resp = c.request("POST", path, [], "")?
+    if resp.status < 200u16 || resp.status >= 300u16 {
+        let msg = std.text.from_utf8_lossy(resp.body)
+        fail DockerError.Http(resp.status, msg)
+    }
+}
+
+/// Ensures `image` is present locally, pulling it on demand (and retrying with a qualified
+/// `docker.io/...` reference when rootless Podman rejects short names). Returns the resolved image ref.
+pub fn DockerClient.ensure_image(c: DockerClient, image: str) -> str needs { std.sys.Net } fails { DockerError } {
+    if c.image_exists(image) {
+        return image.clone()
+    }
+    let qualified = qualify_dockerhub_image(image)
+    if qualified != image && c.image_exists(qualified) {
+        return qualified
+    }
+    match try c.pull_image(image) {
+        .Ok(_) => return image.clone(),
+        .Err(first_err) => {
+            if qualified != image {
+                c.pull_image(qualified)?
+                return qualified
+            }
+            fail first_err
+        },
+    }
+}
+
+/// Creates a container via `POST /{api_version}/containers/create`.
+pub fn DockerClient.create_container(
+    c: DockerClient,
+    spec: DockerContainerSpec,
+    name: str = "",
+) -> str needs { std.sys.Net } fails { DockerError } {
+    let path = if name.is_empty() {
+        "/${c.api_version}/containers/create"
+    } else {
+        "/${c.api_version}/containers/create?name=${url_encode_component(name)}"
+    }
+    let json = build_create_container_body(spec)
+    let resp = c.request("POST", path, std.bytes.of_str(json), "application/json")?
+    if resp.status < 200u16 || resp.status >= 300u16 {
+        let msg = std.text.from_utf8_lossy(resp.body)
+        fail DockerError.Http(resp.status, msg)
+    }
+    parse_create_container_id(resp.body)?
+}
+
+/// Starts a container via `POST /{api_version}/containers/{id}/start`.
+pub fn DockerClient.start_container(
+    c: DockerClient,
+    container_id: str,
+) needs { std.sys.Net } fails { DockerError } {
+    let path = "/${c.api_version}/containers/$container_id/start"
+    let resp = c.request("POST", path, [], "")?
+    if resp.status != 204u16 && resp.status != 304u16 && (resp.status < 200u16 || resp.status >= 300u16) {
+        let msg = std.text.from_utf8_lossy(resp.body)
+        fail DockerError.Http(resp.status, msg)
+    }
+}
+
+/// Inspects a container via `GET /{api_version}/containers/{id}/json`.
+pub fn DockerClient.inspect_container(
+    c: DockerClient,
+    container_id: str,
+) -> DockerInspectInfo needs { std.sys.Net } fails { DockerError } {
+    let path = "/${c.api_version}/containers/$container_id/json"
+    let resp = c.request("GET", path, [], "")?
+    if resp.status < 200u16 || resp.status >= 300u16 {
+        let msg = std.text.from_utf8_lossy(resp.body)
+        fail DockerError.Http(resp.status, msg)
+    }
+    parse_inspect_container(resp.body)?
+}
+
+/// Stops a running container via `POST /{api_version}/containers/{id}/stop?t=...`.
+pub fn DockerClient.stop_container(
+    c: DockerClient,
+    container_id: str,
+    timeout_secs: u64 = 5u64,
+) needs { std.sys.Net } fails { DockerError } {
+    let path = "/${c.api_version}/containers/$container_id/stop?t=$timeout_secs"
+    let resp = c.request("POST", path, [], "")?
+    if resp.status != 204u16 && resp.status != 304u16 && resp.status != 404u16 && (resp.status < 200u16 || resp.status >= 300u16) {
+        let msg = std.text.from_utf8_lossy(resp.body)
+        fail DockerError.Http(resp.status, msg)
+    }
+}
+
+/// Restarts a container via `POST /{api_version}/containers/{id}/restart?t=...`.
+pub fn DockerClient.restart_container(
+    c: DockerClient,
+    container_id: str,
+    timeout_secs: u64 = 5u64,
+) needs { std.sys.Net } fails { DockerError } {
+    let path = "/${c.api_version}/containers/$container_id/restart?t=$timeout_secs"
+    let resp = c.request("POST", path, [], "")?
+    if resp.status != 204u16 && (resp.status < 200u16 || resp.status >= 300u16) {
+        let msg = std.text.from_utf8_lossy(resp.body)
+        fail DockerError.Http(resp.status, msg)
+    }
+}
+
+/// Waits for a container to exit via `POST /{api_version}/containers/{id}/wait`.
+pub fn DockerClient.wait_container(
+    c: DockerClient,
+    container_id: str,
+) -> DockerWaitResult needs { std.sys.Net } fails { DockerError } {
+    let path = "/${c.api_version}/containers/$container_id/wait"
+    let resp = c.request("POST", path, [], "")?
+    if resp.status < 200u16 || resp.status >= 300u16 {
+        let msg = std.text.from_utf8_lossy(resp.body)
+        fail DockerError.Http(resp.status, msg)
+    }
+    parse_wait_response(resp.body)?
+}
+
+/// Retrieves container stdout/stderr via `GET /{api_version}/containers/{id}/logs?stdout=1&stderr=1`.
+pub fn DockerClient.container_logs(
+    c: DockerClient,
+    container_id: str,
+) -> (str, str) needs { std.sys.Net } fails { DockerError } {
+    c.container_logs_since(container_id, 0i64)?
+}
+
+/// Retrieves container stdout/stderr emitted since `since_unix_secs` (0 = all logs).
+pub fn DockerClient.container_logs_since(
+    c: DockerClient,
+    container_id: str,
+    since_unix_secs: i64,
+) -> (str, str) needs { std.sys.Net } fails { DockerError } {
+    let path = if since_unix_secs > 0i64 {
+        "/${c.api_version}/containers/$container_id/logs?stdout=1&stderr=1&since=$since_unix_secs"
+    } else {
+        "/${c.api_version}/containers/$container_id/logs?stdout=1&stderr=1"
+    }
+    let resp = c.request("GET", path, [], "")?
+    if resp.status < 200u16 || resp.status >= 300u16 {
+        let msg = std.text.from_utf8_lossy(resp.body)
+        fail DockerError.Http(resp.status, msg)
+    }
+    strip_docker_stream_headers(resp.body)
+}
+
+/// Removes a container via `DELETE /{api_version}/containers/{id}?force=...&v=...`.
+pub fn DockerClient.remove_container(
+    c: DockerClient,
+    container_id: str,
+    opts: DockerRemoveOptions = DockerRemoveOptions.force_all(),
+) needs { std.sys.Net } fails { DockerError } {
+    let force_q = if opts.force { "1" } else { "0" }
+    let vol_q = if opts.remove_volumes { "1" } else { "0" }
+    let path = "/${c.api_version}/containers/$container_id?force=$force_q&v=$vol_q"
+    let resp = c.request("DELETE", path, [], "")?
+    if resp.status != 204u16 && resp.status != 404u16 && (resp.status < 200u16 || resp.status >= 300u16) {
+        let msg = std.text.from_utf8_lossy(resp.body)
+        fail DockerError.Http(resp.status, msg)
+    }
+}
+
+/// Executes a command synchronously inside a running container via the Docker Exec API.
+pub fn DockerClient.exec_run(
+    c: DockerClient,
+    container_id: str,
+    cmd: Vec<str>,
+    env: Vec<str> = [],
+) -> DockerExecResult needs { std.sys.Net } fails { DockerError } {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_bool("AttachStdout", true)
+    w.field_bool("AttachStderr", true)
+    w.field_bool("Tty", false)
+    w.key("Cmd")
+    write_str_list(mut w, cmd)
+    if !env.is_empty() {
+        w.key("Env")
+        write_str_list(mut w, env)
+    }
+    w.end_object()
+    let create_path = "/${c.api_version}/containers/$container_id/exec"
+    let create_resp = c.request("POST", create_path, std.bytes.of_str(w.finish()), "application/json")?
+    if create_resp.status < 200u16 || create_resp.status >= 300u16 {
+        let msg = std.text.from_utf8_lossy(create_resp.body)
+        fail DockerError.Http(create_resp.status, msg)
+    }
+    let exec_id = parse_create_container_id(create_resp.body)?
+
+    let start_path = "/${c.api_version}/exec/$exec_id/start"
+    let start_body = "{\"Detach\":false,\"Tty\":false}"
+    let start_resp = c.request("POST", start_path, std.bytes.of_str(start_body), "application/json")?
+    if start_resp.status != 101u16 && (start_resp.status < 200u16 || start_resp.status >= 300u16) {
+        let msg = std.text.from_utf8_lossy(start_resp.body)
+        fail DockerError.Http(start_resp.status, msg)
+    }
+    let (stdout, stderr) = strip_docker_stream_headers(start_resp.body)
+
+    let inspect_path = "/${c.api_version}/exec/$exec_id/json"
+    let inspect_resp = c.request("GET", inspect_path, [], "")?
+    let exit_code = if inspect_resp.status >= 200u16 && inspect_resp.status < 300u16 {
+        parse_exec_exit_code(inspect_resp.body)?
+    } else {
+        0i64
+    }
+    DockerExecResult { exit_code, stdout, stderr }
+}
