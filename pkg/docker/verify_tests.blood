@@ -1,0 +1,488 @@
+/// Stateful model checking (`verify.Model` + `verify.Sut` + `verify.breaks`) and
+/// property-based tests for `docker` pure/in-memory codecs, URI reachability,
+/// and `DockerEngine.Fake` orphan reconciliation.
+namespace docker
+
+// =============================================================================
+// 1. Stateful Model + Conformance + Mutation Gate: Container Lifecycle &
+//    Orphan Reconciliation via `DockerEngine.Fake`
+// =============================================================================
+
+@derive(Copy, Eq, Hash, Show)
+priv struct DockerReconState {
+    // 0 = absent, 1 = created/stopped, 2 = running
+    slot_a: u8,     // managed, instance = "inst-a"
+    slot_b: u8,     // managed, instance = "inst-b"
+    unmanaged: u8,  // unmanaged container (no blood.docker.managed label)
+}
+
+@derive(Copy, Eq, Show)
+priv enum DockerReconAct {
+    Create(u8),
+    Start(u8),
+    Stop(u8),
+    Remove(u8),
+    ReconcileKeepA,
+    ReconcileAll,
+}
+
+@derive(Copy, Eq)
+priv enum DockerReconFault {
+    None,
+    RemoveUnmanagedOnReconcile,
+    SkipStoppedOrphan,
+}
+
+@derive(Copy)
+priv struct DockerReconModel {
+    drop_unmanaged_bug: bool,
+}
+
+priv fn docker_get_slot(s: DockerReconState, slot: u8) -> u8 {
+    if slot == 0u8 { s.slot_a } else if slot == 1u8 { s.slot_b } else { s.unmanaged }
+}
+
+priv fn docker_set_slot(s: DockerReconState, slot: u8, v: u8) -> DockerReconState {
+    DockerReconState {
+        slot_a: if slot == 0u8 { v } else { s.slot_a },
+        slot_b: if slot == 1u8 { v } else { s.slot_b },
+        unmanaged: if slot == 2u8 { v } else { s.unmanaged },
+    }
+}
+
+impl verify.Named<DockerReconAct> for DockerReconModel {
+    fn action_name(_m: Self, a: DockerReconAct) -> str {
+        match a {
+            .Create(0u8) => "create_a",
+            .Create(1u8) => "create_b",
+            .Create(_) => "create_unmanaged",
+            .Start(0u8) => "start_a",
+            .Start(1u8) => "start_b",
+            .Start(_) => "start_unmanaged",
+            .Stop(0u8) => "stop_a",
+            .Stop(1u8) => "stop_b",
+            .Stop(_) => "stop_unmanaged",
+            .Remove(0u8) => "remove_a",
+            .Remove(1u8) => "remove_b",
+            .Remove(_) => "remove_unmanaged",
+            .ReconcileKeepA => "reconcile_keep_a",
+            .ReconcileAll => "reconcile_all",
+        }
+    }
+}
+
+impl verify.Model<DockerReconState, DockerReconAct> for DockerReconModel {
+    fn init(_m: Self, mut out: Vec<DockerReconState>) {
+        out.push(DockerReconState { slot_a: 0u8, slot_b: 0u8, unmanaged: 0u8 })
+    }
+
+    fn actions(_m: Self, s: DockerReconState, mut out: Vec<DockerReconAct>) {
+        for slot in 0u8..3u8 {
+            let st = docker_get_slot(s, slot)
+            if st == 0u8 {
+                out.push(.Create(slot))
+            } else if st == 1u8 {
+                out.push(.Start(slot))
+                out.push(.Remove(slot))
+            } else {
+                out.push(.Stop(slot))
+                out.push(.Remove(slot))
+            }
+        }
+        out.push(.ReconcileKeepA)
+        out.push(.ReconcileAll)
+    }
+
+    fn step(m: Self, s: DockerReconState, a: DockerReconAct) -> Option<DockerReconState> {
+        match a {
+            .Create(slot) => {
+                if docker_get_slot(s, slot) != 0u8 { return .None }
+                .Some(docker_set_slot(s, slot, 1u8))
+            },
+            .Start(slot) => {
+                if docker_get_slot(s, slot) != 1u8 { return .None }
+                .Some(docker_set_slot(s, slot, 2u8))
+            },
+            .Stop(slot) => {
+                if docker_get_slot(s, slot) != 2u8 { return .None }
+                .Some(docker_set_slot(s, slot, 1u8))
+            },
+            .Remove(slot) => {
+                if docker_get_slot(s, slot) == 0u8 { return .None }
+                .Some(docker_set_slot(s, slot, 0u8))
+            },
+            .ReconcileKeepA => {
+                .Some(DockerReconState {
+                    slot_a: s.slot_a,
+                    slot_b: 0u8,
+                    unmanaged: if m.drop_unmanaged_bug { 0u8 } else { s.unmanaged },
+                })
+            },
+            .ReconcileAll => {
+                .Some(DockerReconState {
+                    slot_a: 0u8,
+                    slot_b: 0u8,
+                    unmanaged: if m.drop_unmanaged_bug { 0u8 } else { s.unmanaged },
+                })
+            },
+        }
+    }
+
+    fn check(_m: Self, s: DockerReconState, mut broken: Vec<verify.FailureId>) {
+        if s.slot_a > 2u8 || s.slot_b > 2u8 || s.unmanaged > 2u8 {
+            broken.push(verify.FailureId.invariant("state", .Custom("invalid_slot_status")))
+        }
+    }
+}
+
+priv struct DockerReconSut {
+    fake: FakeDockerState,
+    slot_ids: [str; 3],
+    fault: DockerReconFault,
+}
+
+priv fn docker_new_sut(fault: DockerReconFault) -> DockerReconSut {
+    DockerReconSut {
+        fake: FakeDockerState.new(),
+        slot_ids: ["", "", ""],
+        fault,
+    }
+}
+
+priv fn docker_slot_spec(slot: u8) -> DockerContainerSpec {
+    let spec = DockerContainerSpec.basic("postgres:16-alpine")
+    if slot == 0u8 {
+        spec.labels = managed_labels("rds", "inst-a", "db-a")
+    } else if slot == 1u8 {
+        spec.labels = managed_labels("rds", "inst-b", "db-b")
+    }
+    spec
+}
+
+impl verify.Sut<DockerReconState, DockerReconAct> for DockerReconSut {
+    fn reset(mut sut: Self) {
+        sut.fake = FakeDockerState.new()
+        sut.slot_ids = ["", "", ""]
+    }
+
+    fn apply(mut sut: Self, a: DockerReconAct) fails { verify.Refused } {
+        let shared = std.sync.Shared.new_mutex<FakeDockerState>(sut.fake.clone())
+        let client = DockerClient.new("/var/run/docker.sock")
+        let accepted: bool = provide { DockerEngine.Fake(shared) } {
+            match a {
+                .Create(slot) => {
+                    let idx = slot.to_u64()
+                    if !sut.slot_ids[idx].is_empty() {
+                        false
+                    } else {
+                        match try DockerEngine.create_container(client, docker_slot_spec(slot)) {
+                            .Ok(cid) => {
+                                sut.slot_ids[idx] = cid
+                                true
+                            },
+                            .Err(_) => false,
+                        }
+                    }
+                },
+                .Start(slot) => {
+                    let idx = slot.to_u64()
+                    let cid = sut.slot_ids[idx].clone()
+                    if cid.is_empty() {
+                        false
+                    } else {
+                        (try DockerEngine.start_container(client, cid)) is .Ok(_)
+                    }
+                },
+                .Stop(slot) => {
+                    let idx = slot.to_u64()
+                    let cid = sut.slot_ids[idx].clone()
+                    if cid.is_empty() {
+                        false
+                    } else {
+                        (try DockerEngine.stop_container(client, cid, 2u64)) is .Ok(_)
+                    }
+                },
+                .Remove(slot) => {
+                    let idx = slot.to_u64()
+                    let cid = sut.slot_ids[idx].clone()
+                    if cid.is_empty() {
+                        false
+                    } else {
+                        let ok = (try DockerEngine.remove_container(client, cid, DockerRemoveOptions.force_all())) is .Ok(_)
+                        if ok { sut.slot_ids[idx] = "" }
+                        ok
+                    }
+                },
+                .ReconcileKeepA => {
+                    let want_removed: u64 = if sut.slot_ids[1u64].is_empty() { 0u64 } else { 1u64 }
+                    let skip_stopped = if sut.fault is .SkipStoppedOrphan && !sut.slot_ids[1u64].is_empty() {
+                        match try DockerEngine.inspect_container(client, sut.slot_ids[1u64]) {
+                            .Ok(info) => !info.running,
+                            .Err(_) => false,
+                        }
+                    } else {
+                        false
+                    }
+                    if skip_stopped {
+                        true
+                    } else {
+                        let got = reconcile_orphans_with_engine(client, .Some("rds"), .Some("inst-a"))
+                        if sut.fault is .RemoveUnmanagedOnReconcile && !sut.slot_ids[2u64].is_empty() {
+                            let _ = try DockerEngine.remove_container(client, sut.slot_ids[2u64], DockerRemoveOptions.force_all())
+                            sut.slot_ids[2u64] = ""
+                        }
+                        if got == want_removed {
+                            sut.slot_ids[1u64] = ""
+                            true
+                        } else {
+                            false
+                        }
+                    }
+                },
+                .ReconcileAll => {
+                    let want_removed: u64 = (if sut.slot_ids[0u64].is_empty() { 0u64 } else { 1u64 })
+                        + (if sut.slot_ids[1u64].is_empty() { 0u64 } else { 1u64 })
+                    let got = reconcile_orphans_with_engine(client, .Some("rds"), .None)
+                    if sut.fault is .RemoveUnmanagedOnReconcile && !sut.slot_ids[2u64].is_empty() {
+                        let _ = try DockerEngine.remove_container(client, sut.slot_ids[2u64], DockerRemoveOptions.force_all())
+                        sut.slot_ids[2u64] = ""
+                    }
+                    if got == want_removed {
+                        sut.slot_ids[0u64] = ""
+                        sut.slot_ids[1u64] = ""
+                        true
+                    } else {
+                        false
+                    }
+                },
+            }
+        }
+        sut.fake = std.sync.Shared.with_mutex<FakeDockerState, FakeDockerState>(shared, { s => s.clone() })
+        std.sync.Shared.release_mutex<FakeDockerState>(move shared)
+        if !accepted {
+            fail verify.Refused {}
+        }
+    }
+
+    fn observe(sut: Self) -> DockerReconState {
+        let shared = std.sync.Shared.new_mutex<FakeDockerState>(sut.fake.clone())
+        let client = DockerClient.new("/var/run/docker.sock")
+        let st = provide { DockerEngine.Fake(shared) } {
+            let slot_vals: [u8; 3] = [0u8, 0u8, 0u8]
+            for i in 0u64..3u64 {
+                let cid = sut.slot_ids[i].clone()
+                if !cid.is_empty() {
+                    if (try DockerEngine.inspect_container(client, cid)) is .Ok(info) {
+                        slot_vals[i] = if info.running { 2u8 } else { 1u8 }
+                    }
+                }
+            }
+            // Cross-check `list_containers(all=false)` only reports running containers.
+            let running_count: u64 = (if slot_vals[0u64] == 2u8 { 1u64 } else { 0u64 })
+                + (if slot_vals[1u64] == 2u8 { 1u64 } else { 0u64 })
+                + (if slot_vals[2u64] == 2u8 { 1u64 } else { 0u64 })
+            let listed_running = match try DockerEngine.list_containers(client, false, []) {
+                .Ok(cs) => cs.len(),
+                .Err(_) => 99u64,
+            }
+            if listed_running != running_count {
+                slot_vals[0u64] = 9u8
+            }
+            DockerReconState {
+                slot_a: slot_vals[0u64],
+                slot_b: slot_vals[1u64],
+                unmanaged: slot_vals[2u64],
+            }
+        }
+        std.sync.Shared.release_mutex<FakeDockerState>(move shared)
+        st
+    }
+}
+
+test "docker container lifecycle and orphan reconciliation model conform and mutation gate" {
+    let sp = verify.spec<DockerReconModel, DockerReconState, DockerReconAct>(
+        DockerReconModel { drop_unmanaged_bug: false },
+    )
+    let explored = sp.try_explore(.{ name: "docker_reconcile" })
+    explored.verdict.assert_proved()
+    assert match explored.verdict {
+        verify.Proof.Proved { stats: verify.ProofStats.Graph { states, .. } } => states == 27u64,
+        _ => false,
+    }
+
+    let sut = docker_new_sut(.None)
+    sp.conform(explored.space, mut sut, .{ name: "docker_reconcile_conform" })
+
+    let m_unmanaged = docker_new_sut(.RemoveUnmanagedOnReconcile)
+    let m_skip_stopped = docker_new_sut(.SkipStoppedOrphan)
+    let bad_sp = verify.spec<DockerReconModel, DockerReconState, DockerReconAct>(
+        DockerReconModel { drop_unmanaged_bug: true },
+    )
+    let bad_explored = bad_sp.try_explore(.{ name: "docker_bad_model" })
+    let good_sut = docker_new_sut(.None)
+
+    let checks: Vec<verify.BreakVerdict> = [
+        verify.breaks(
+            "reconcile_removes_unmanaged",
+            sp.try_conform(explored.space, mut m_unmanaged, .{ name: "docker_m_unmanaged" }),
+            .{ kind: .Some(.ConformDrift) },
+        ),
+        verify.breaks(
+            "reconcile_skips_stopped_orphan",
+            sp.try_conform(explored.space, mut m_skip_stopped, .{ name: "docker_m_skip_stopped" }),
+            .{ kind: .Some(.ConformDrift) },
+        ),
+        verify.breaks(
+            "bad_model_drops_unmanaged",
+            bad_sp.try_conform(bad_explored.space, mut good_sut, .{ name: "docker_m_bad_model" }),
+            .{ kind: .Some(.ConformDrift) },
+        ),
+    ]
+    verify.assert_all_break(checks)
+}
+
+// =============================================================================
+// 2. Property-Based Tests: HTTP Chunked Codec, Multiplexed Logs, Reachability,
+//    Image Qualification, and Container Spec / Label JSON
+// =============================================================================
+
+priv fn docker_hex_u64(n: u64) -> str {
+    let digits = "0123456789abcdef"
+    if n == 0u64 { return "0" }
+    let rev: Vec<u8> = []
+    let v = n
+    while v > 0u64 {
+        rev.push(digits.byte(v % 16u64))
+        v = v / 16u64
+    }
+    let out = std.bytes.Bytes.with_capacity(rev.len())
+    let k = rev.len()
+    while k > 0u64 {
+        k -= 1u64
+        out.push_byte(rev[k])
+    }
+    out.to_str() catch { std.Malformed { .. } => "0" }
+}
+
+test "docker chunked HTTP response parsing roundtrips arbitrary payloads and chunk splits" {
+    verify.property(name: "docker_chunked_roundtrip", seed: 801u64, trials: 64u64) { mut t =>
+        let statuses: [u16; 4] = [200u16, 201u16, 404u16, 500u16]
+        let status = statuses[t.uint_span(0u64, 3u64)]
+        let n_chunks = t.uint_span(0u64, 5u64)
+        let expected = std.bytes.Bytes.new()
+        let chunked = std.bytes.Bytes.new()
+        for _ in 0u64..n_chunks {
+            let clen = t.uint_span(1u64, 24u64)
+            chunked.push_str(docker_hex_u64(clen))
+            chunked.push_str("\r\n")
+            for _ in 0u64..clen {
+                let b = t.uint_span(32u64, 126u64).to_u8()
+                expected.push_byte(b)
+                chunked.push_byte(b)
+            }
+            chunked.push_str("\r\n")
+        }
+        chunked.push_str("0\r\n\r\n")
+
+        let chunked_vec = std.bytes.Bytes.into_vec(move chunked)
+        let expected_vec = std.bytes.Bytes.into_vec(move expected)
+
+        let wire = std.bytes.Bytes.new()
+        wire.push_str("HTTP/1.1 $status OK\r\nTransfer-Encoding: chunked\r\n\r\n")
+        wire.push_bytes(chunked_vec)
+        let wire_vec = std.bytes.Bytes.into_vec(move wire)
+
+        let dec_ok = match try decode_chunked_body(chunked_vec) {
+            .Ok(b) => b == expected_vec,
+            .Err(_) => false,
+        }
+        let resp_ok = match try parse_http_response(wire_vec) {
+            .Ok(r) => r.status == status && r.body == expected_vec,
+            .Err(_) => false,
+        }
+        dec_ok && resp_ok
+    }
+}
+
+test "docker stream header demuxer roundtrips interleaved stdout and stderr frames" {
+    verify.property(name: "docker_stream_demux", seed: 802u64, trials: 64u64) { mut t =>
+        let n_frames = t.uint_span(0u64, 6u64)
+        let raw = std.bytes.Bytes.new()
+        let want_out = ""
+        let want_err = ""
+        let parts = ["ok", "line\n", "err!", "12345", "hello world"]
+        for _ in 0u64..n_frames {
+            let is_err = t.bool()
+            let msg = parts[t.uint_span(0u64, parts.len() - 1u64)]
+            let mb = std.bytes.of_str(msg)
+            raw.push_byte(if is_err { 2u8 } else { 1u8 })
+            raw.push_byte(0u8)
+            raw.push_byte(0u8)
+            raw.push_byte(0u8)
+            raw.push_u32_be(mb.len().to_u32())
+            raw.push_bytes(mb)
+            if is_err { want_err.push(msg) } else { want_out.push(msg) }
+        }
+        let (got_out, got_err) = strip_docker_stream_headers(std.bytes.Bytes.into_vec(move raw))
+        got_out == want_out && got_err == want_err
+    }
+}
+
+test "docker reachability endpoint rewrite, image qualification, and socket candidates invariants" {
+    verify.property(name: "docker_reachability_and_images", seed: 803u64, trials: 64u64) { mut t =>
+        // 1. Endpoint rewrite: loopback always rewritten and idempotent; external unchanged.
+        let schemes = ["http", "https"]
+        let loopbacks = ["localhost", "127.0.0.1", "0.0.0.0", "[::1]"]
+        let aliases = ["host.docker.internal", "host.containers.internal"]
+        let scheme = schemes[t.uint_span(0u64, 1u64)]
+        let lb = loopbacks[t.uint_span(0u64, 3u64)]
+        let alias = aliases[t.uint_span(0u64, 1u64)]
+        let port = t.uint_span(1000u64, 65000u64)
+        let url = "$scheme://$lb:$port/api/v1"
+        let rewritten = rewrite_endpoint_for_container(url, alias)
+        let idemp_url = rewrite_endpoint_for_container(rewritten, alias)
+        let ext_url = "$scheme://api.example.com:$port/x"
+        let rewrite_ok = rewritten == "$scheme://$alias:$port/api/v1"
+            && idemp_url == rewritten
+            && rewrite_endpoint_for_container(ext_url, alias) == ext_url
+
+        // 2. Docker Hub image qualification: idempotent and always contains '/'.
+        let imgs = ["redis:7", "postgres:16-alpine", "valkey/valkey:8", "ghcr.io/org/app:1", "localhost:5000/img:latest"]
+        let img = imgs[t.uint_span(0u64, imgs.len() - 1u64)]
+        let q1 = qualify_dockerhub_image(img)
+        let q2 = qualify_dockerhub_image(q1)
+        let img_ok = q1.contains("/") && q1 == q2
+
+        // 3. Socket candidates: deduplicated, non-empty, explicit non-default wins strictly.
+        let explicit = if t.bool() { "tcp://127.0.0.1:2375" } else { "" }
+        let dh = if t.bool() { "unix:///tmp/custom.sock" } else { "" }
+        let xdg = if t.bool() { "/run/user/1000" } else { "" }
+        let cands = docker_socket_candidates(DockerSocketEnv {
+            configured: explicit.clone(),
+            docker_host: dh,
+            xdg_runtime_dir: xdg,
+        })
+        let cands_ok = if !explicit.is_empty() {
+            cands.len() == 1u64 && cands[0u64] == explicit
+        } else {
+            let unique = true
+            for i in 0u64..cands.len() {
+                if cands[i].is_empty() { unique = false }
+                for j in (i + 1u64)..cands.len() {
+                    if cands[i] == cands[j] { unique = false }
+                }
+            }
+            unique && cands.len() >= 2u64
+        }
+
+        // 4. Container spec & label filters JSON are always valid parseable JSON.
+        let spec = DockerContainerSpec.basic(q1)
+        spec.labels = managed_labels("lambda", "inst-1", "fn-1")
+        let spec_json = build_create_container_body(spec)
+        let filt_json = build_label_filters_json(["blood.docker.managed=true", "blood.docker.service=lambda"])
+        let json_ok = parse_json_str(spec_json) is .Some(_)
+            && parse_json_str(filt_json) is .Some(_)
+
+        rewrite_ok && img_ok && cands_ok && json_ok
+    }
+}

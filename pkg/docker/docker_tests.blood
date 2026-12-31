@@ -337,3 +337,32 @@ test "foundation spec reconcile and reachability" {
     assert wire_s.contains("X-Custom: yes\r\n")
     assert wire_s.contains("Content-Length: 8\r\n")
 }
+test "DockerEngine.Fake supports full lifecycle and orphan reconciliation without sockets" {
+    let fake_state = FakeDockerState.new()
+    fake_state.seed_container("orphan-1", "valkey:8", true, managed_labels("elasticache", "old-inst", "cache-a"))
+    fake_state.seed_container("keep-1", "valkey:8", true, managed_labels("elasticache", "cur-inst", "cache-b"))
+    let shared = std.sync.Shared.new_mutex<FakeDockerState>(move fake_state)
+    defer std.sync.Shared.release_mutex<FakeDockerState>(move shared)
+
+    let client = DockerClient.new("/nonexistent/fake.sock")
+    provide { DockerEngine.Fake(shared) } {
+        assert DockerEngine.ping(client)
+        assert DockerEngine.daemon_info(client).engine == .Docker
+        let img = DockerEngine.ensure_image(client, "postgres:17")?
+        assert img == "docker.io/library/postgres:17"
+        let spec = DockerContainerSpec.basic(img)
+        spec.port_bindings = [DockerPortBinding { container_port: "5432/tcp", host_ip: "127.0.0.1", host_port: "0" }]
+        let cid = DockerEngine.create_container(client, spec)?
+        DockerEngine.start_container(client, cid)?
+        let info = DockerEngine.inspect_container(client, cid)?
+        assert info.running
+        assert info.mapped_ports.get_cloned("5432/tcp") is .Some(_)
+        let removed = reconcile_orphans_with_engine(client, .None, .Some("cur-inst"))
+        assert removed == 1u64
+        DockerEngine.stop_container(client, cid, 2u64)?
+        DockerEngine.remove_container(client, cid, DockerRemoveOptions.force_all())?
+    }
+    let removed_ids = std.sync.Shared.with_mutex<FakeDockerState, Vec<str>>(shared, { s => s.removed_ids.clone() })
+    assert removed_ids.contains("orphan-1")
+    assert !removed_ids.contains("keep-1")
+}

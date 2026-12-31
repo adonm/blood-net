@@ -172,177 +172,32 @@ priv fn push_unique_str(mut dst: Vec<str>, val: str) {
 
 /// Builds a wire-level HTTP/1.1 request for the Docker/Podman Engine API.
 pub fn build_http_request(req: DockerHttpRequest) -> Vec<u8> {
-    let buf = std.bytes.Bytes.with_capacity(256u64 + req.body.len())
-    buf.push_str(req.method)
-    buf.push_str(" ")
-    buf.push_str(req.path)
-    buf.push_str(" HTTP/1.1\r\nHost: ")
-    buf.push_str(req.host)
-    buf.push_str("\r\nUser-Agent: blood-docker/0.1\r\nConnection: close\r\n")
+    let headers: Vec<(str, str)> = [("User-Agent", "blood-docker/0.2")]
     if !req.content_type.is_empty() {
-        buf.push_str("Content-Type: ")
-        buf.push_str(req.content_type)
-        buf.push_str("\r\n")
+        headers.push(("Content-Type", req.content_type.clone()))
     }
-    if req.body.len() > 0u64 || req.method == "POST" || req.method == "PUT" {
-        buf.push_str("Content-Length: ")
-        buf.push_u64(req.body.len())
-        buf.push_str("\r\n")
-    }
-    buf.push_str("\r\n")
-    if req.body.len() > 0u64 {
-        buf.push_bytes(req.body)
-    }
-    std.bytes.Bytes.into_vec(move buf)
-}
-
-priv fn find_crlf_crlf(raw: [u8]) -> Option<u64> {
-    if raw.len() < 4u64 {
-        return .None
-    }
-    let limit = raw.len() - 3u64
-    for i in 0..limit {
-        if raw[i] == '\r' && raw[i + 1u64] == '\n' && raw[i + 2u64] == '\r' && raw[i + 3u64] == '\n' {
-            return .Some(i)
-        }
-    }
-    .None
-}
-
-priv fn find_crlf_from(raw: [u8], start: u64) -> Option<u64> {
-    if raw.len() < start + 2u64 {
-        return .None
-    }
-    let limit = raw.len() - 1u64
-    for i in start..limit {
-        if raw[i] == '\r' && raw[i + 1u64] == '\n' {
-            return .Some(i)
-        }
-    }
-    .None
-}
-
-priv fn parse_hex_u64(s: str) -> Option<u64> {
-    let trimmed = s.trim()
-    if trimmed.is_empty() {
-        return .None
-    }
-    let acc: u64 = 0u64
-    for i in 0..trimmed.len() {
-        let b = trimmed.byte(i)
-        if b == ';' {
-            break
-        }
-        let digit: u64 = if b >= '0' && b <= '9' {
-            (b - '0').to_u64()
-        } else if b >= 'a' && b <= 'f' {
-            (b - 'a').to_u64() + 10u64
-        } else if b >= 'A' && b <= 'F' {
-            (b - 'A').to_u64() + 10u64
-        } else {
-            return .None
-        }
-        if acc > 0x0FFF_FFFF_FFFF_FFFFu64 {
-            return .None
-        }
-        acc = (acc << 4u64) | digit
-    }
-    .Some(acc)
+    http1_build_request(req.method, req.path, req.host, headers, req.body, "close")
 }
 
 /// Decodes an HTTP/1.1 `Transfer-Encoding: chunked` body.
 pub fn decode_chunked_body(raw: [u8]) -> Vec<u8> fails { DockerError } {
-    let out = std.bytes.Bytes.new()
-    let pos: u64 = 0u64
-    while pos < raw.len() {
-        let .Some(line_end) = find_crlf_from(raw, pos) else {
-            fail DockerError.Protocol("chunked encoding missing CRLF after size")
-        }
-        let size_slice = raw[pos..line_end]
-        let size_str = std.text.from_utf8_slice(size_slice) catch {
-            _ => fail DockerError.Protocol("non-UTF8 chunk size"),
-        }
-        let .Some(chunk_len) = parse_hex_u64(size_str) else {
-            fail DockerError.Protocol("invalid hex chunk size: $size_str")
-        }
-        pos = line_end + 2u64
-        if chunk_len == 0u64 {
-            break
-        }
-        if pos + chunk_len > raw.len() {
-            fail DockerError.Protocol("truncated chunked body")
-        }
-        out.push_bytes(raw[pos..pos + chunk_len])
-        pos += chunk_len
-        if pos + 2u64 <= raw.len() && raw[pos] == '\r' && raw[pos + 1u64] == '\n' {
-            pos += 2u64
-        }
+    match http1_decode_chunked_body(raw) {
+        .Ok(body) => body,
+        .Err(msg) => fail DockerError.Protocol(msg),
     }
-    std.bytes.Bytes.into_vec(move out)
 }
 
 /// Parses a raw HTTP/1.1 response from the Docker/Podman Engine API (supports `Content-Length`,
 /// `Transfer-Encoding: chunked`, and `101 UPGRADED` raw stream responses).
 pub fn parse_http_response(raw: [u8]) -> DockerHttpResponse fails { DockerError } {
-    let .Some(hdr_end) = find_crlf_crlf(raw) else {
-        fail DockerError.Protocol("incomplete HTTP response from Docker daemon")
-    }
-    let head_str = std.text.from_utf8_slice(raw[0..hdr_end]) catch {
-        _ => fail DockerError.Protocol("non-UTF8 HTTP response headers"),
-    }
-    let lines = head_str.split("\r\n")
-    if lines.is_empty() {
-        fail DockerError.Protocol("empty HTTP status line")
-    }
-    let status_parts = lines[0u64].split(" ")
-    if status_parts.len() < 2u64 || !status_parts[0u64].starts_with("HTTP/") {
-        fail DockerError.Protocol("malformed HTTP status line: ${lines[0u64]}")
-    }
-    let status_u64 = std.num.parse_u64(status_parts[1u64]) catch {
-        _ => fail DockerError.Protocol("invalid HTTP status code: ${status_parts[1u64]}"),
-    }
-
-    let headers: Vec<(str, str)> = []
-    let is_chunked = false
-    let content_len: Option<u64> = .None
-    for idx in 1..lines.len() {
-        let line = lines[idx]
-        if line.is_empty() {
-            continue
-        }
-        let colon = line.find(":") catch { std.NotFound { .. } => continue }
-        let name = line[0..colon].trim()
-        let value = line[colon + 1u64..line.len()].trim()
-        if eq_ascii_ci(name, "transfer-encoding") && ascii_lower(value).contains("chunked") {
-            is_chunked = true
-        } else if eq_ascii_ci(name, "content-length") {
-            let cl_opt: Option<u64> = try std.num.parse_u64(value)
-            if cl_opt is .Some(cl) {
-                content_len = .Some(cl)
-            }
-        }
-        headers.push((name, value))
-    }
-
-    let body_start = hdr_end + 4u64
-    let raw_body = raw[body_start..raw.len()]
-    let body: Vec<u8> = if is_chunked {
-        decode_chunked_body(raw_body)?
-    } else if content_len is .Some(cl) {
-        let take = if cl < raw_body.len() { cl } else { raw_body.len() }
-        let b = std.bytes.Bytes.with_capacity(take)
-        b.push_bytes(raw_body[0..take])
-        std.bytes.Bytes.into_vec(move b)
-    } else {
-        let b = std.bytes.Bytes.with_capacity(raw_body.len())
-        b.push_bytes(raw_body)
-        std.bytes.Bytes.into_vec(move b)
-    }
-
-    DockerHttpResponse {
-        status: status_u64.to_u16(),
-        headers,
-        body,
+    match http1_parse_response_eof(raw, true, true) {
+        .Complete { response, .. } => DockerHttpResponse {
+            status: response.status,
+            headers: response.headers,
+            body: response.body,
+        },
+        .Incomplete => fail DockerError.Protocol("incomplete HTTP response from Docker daemon"),
+        .Malformed(msg) => fail DockerError.Protocol(msg),
     }
 }
 

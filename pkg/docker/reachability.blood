@@ -119,9 +119,16 @@ pub fn rewrite_endpoint_for_container(base_url: str, host_alias: str) -> str {
     let authority = rest[0u64..slash_idx].clone()
     let tail = if slash_idx < rest.len() { rest[slash_idx..rest.len()].clone() } else { "" }
 
-    let (host_part, port_suffix) = match try authority.find(":") {
-        .Ok(c) => (authority[0u64..c].clone(), authority[c..authority.len()].clone()),
-        .Err(_) => (authority.clone(), ""),
+    let (host_part, port_suffix) = if authority.starts_with("[") {
+        match try authority.find("]") {
+            .Ok(rb) => (authority[0u64..rb + 1u64].clone(), authority[rb + 1u64..authority.len()].clone()),
+            .Err(_) => (authority.clone(), ""),
+        }
+    } else {
+        match try authority.find(":") {
+            .Ok(c) => (authority[0u64..c].clone(), authority[c..authority.len()].clone()),
+            .Err(_) => (authority.clone(), ""),
+        }
     }
     let low_host = ascii_lower(host_part)
     if low_host == "localhost" || low_host == "127.0.0.1" || low_host == "0.0.0.0" || low_host == "[::1]" || low_host == "::1" {

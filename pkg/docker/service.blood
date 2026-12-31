@@ -1,0 +1,370 @@
+/// Custom Blood `service` / `layer` seam for the Docker/Podman Engine API.
+///
+/// Production code provides `DockerEngine.Live` (backed by `DockerClient` over AF_UNIX/TCP);
+/// unit tests across `pkg/docker`, `pkg/lambda`, `pkg/rds`, and `pkg/gateway` inject
+/// `DockerEngine.Fake(state)` without spawning mock Unix sockets or child processes.
+namespace docker
+
+/// Abstract Docker/Podman Engine operations injectable via Blood `provide { ... }`.
+pub service DockerEngine {
+    fn ping(client: DockerClient) -> bool
+    fn daemon_info(client: DockerClient) -> DockerDaemonInfo
+    fn ensure_image(client: DockerClient, image: str) -> str fails { DockerError }
+    fn create_container(client: DockerClient, spec: DockerContainerSpec) -> str fails { DockerError }
+    fn start_container(client: DockerClient, id: str) fails { DockerError }
+    fn stop_container(client: DockerClient, id: str, timeout_secs: u64) fails { DockerError }
+    fn restart_container(client: DockerClient, id: str, timeout_secs: u64) fails { DockerError }
+    fn remove_container(client: DockerClient, id: str, options: DockerRemoveOptions) fails { DockerError }
+    fn inspect_container(client: DockerClient, id: str) -> DockerInspectInfo fails { DockerError }
+    fn wait_container(client: DockerClient, id: str) -> DockerWaitResult fails { DockerError }
+    fn container_logs(client: DockerClient, id: str) -> (str, str) fails { DockerError }
+    fn container_logs_since(client: DockerClient, id: str, since_unix_secs: i64) -> (str, str) fails { DockerError }
+    fn exec_run(client: DockerClient, id: str, cmd: Vec<str>, env: Vec<str>) -> DockerExecResult fails { DockerError }
+    fn list_containers(client: DockerClient, all: bool, label_filters: Vec<str>) -> Vec<DockerContainerSummary> fails { DockerError }
+}
+
+/// Live production layer delegating every `DockerEngine` operation to `DockerClient` over AF_UNIX/TCP.
+pub layer DockerEngine.Live: DockerEngine needs { std.sys.Net } {
+    fn ping(client: DockerClient) -> bool {
+        client.ping()
+    }
+
+    fn daemon_info(client: DockerClient) -> DockerDaemonInfo {
+        client.daemon_info()
+    }
+
+    fn ensure_image(client: DockerClient, image: str) -> str fails { DockerError } {
+        client.ensure_image(image)?
+    }
+
+    fn create_container(client: DockerClient, spec: DockerContainerSpec) -> str fails { DockerError } {
+        client.create_container(spec)?
+    }
+
+    fn start_container(client: DockerClient, id: str) fails { DockerError } {
+        client.start_container(id)?
+    }
+
+    fn stop_container(client: DockerClient, id: str, timeout_secs: u64) fails { DockerError } {
+        client.stop_container(id, timeout_secs)?
+    }
+
+    fn restart_container(client: DockerClient, id: str, timeout_secs: u64) fails { DockerError } {
+        client.restart_container(id, timeout_secs)?
+    }
+
+    fn remove_container(client: DockerClient, id: str, options: DockerRemoveOptions) fails { DockerError } {
+        client.remove_container(id, options)?
+    }
+
+    fn inspect_container(client: DockerClient, id: str) -> DockerInspectInfo fails { DockerError } {
+        client.inspect_container(id)?
+    }
+
+    fn wait_container(client: DockerClient, id: str) -> DockerWaitResult fails { DockerError } {
+        client.wait_container(id)?
+    }
+
+    fn container_logs(client: DockerClient, id: str) -> (str, str) fails { DockerError } {
+        client.container_logs(id)?
+    }
+
+    fn container_logs_since(client: DockerClient, id: str, since_unix_secs: i64) -> (str, str) fails { DockerError } {
+        client.container_logs_since(id, since_unix_secs)?
+    }
+
+    fn exec_run(client: DockerClient, id: str, cmd: Vec<str>, env: Vec<str>) -> DockerExecResult fails { DockerError } {
+        client.exec_run(id, cmd, env)?
+    }
+
+    fn list_containers(client: DockerClient, all: bool, label_filters: Vec<str>) -> Vec<DockerContainerSummary> fails { DockerError } {
+        client.list_containers(all, label_filters)?
+    }
+}
+
+/// In-memory container record stored inside [[FakeDockerState]].
+@derive(Eq, Show)
+pub struct FakeContainerRecord {
+    pub id: str,
+    pub image: str,
+    pub running: bool,
+    pub exit_code: i64,
+    pub labels: Map<str, str>,
+    pub mapped_ports: Map<str, u16>,
+    pub stdout: str,
+    pub stderr: str,
+}
+
+/// Deterministic in-memory state backing `DockerEngine.Fake` for zero-socket unit tests.
+@derive(Eq, Show)
+pub struct FakeDockerState {
+    pub ping_ok: bool,
+    pub daemon_info: DockerDaemonInfo,
+    pub containers: Map<str, FakeContainerRecord>,
+    pub pulled_images: Vec<str>,
+    pub stopped_ids: Vec<str>,
+    pub removed_ids: Vec<str>,
+    pub exec_commands: Vec<Vec<str>>,
+    pub next_exec_result: DockerExecResult,
+    pub next_seq: u64,
+    pub next_port: u16,
+}
+
+pub fn FakeDockerState.new() -> FakeDockerState {
+    FakeDockerState {
+        ping_ok: true,
+        daemon_info: DockerDaemonInfo {
+            engine: .Docker,
+            server_version: "27.0.0-fake",
+            os_type: "linux",
+        },
+        containers: Map.new(),
+        pulled_images: [],
+        stopped_ids: [],
+        removed_ids: [],
+        exec_commands: [],
+        next_exec_result: DockerExecResult { exit_code: 0i64, stdout: "", stderr: "" },
+        next_seq: 1u64,
+        next_port: 32000u16,
+    }
+}
+
+/// Seeds a pre-existing managed container in [[FakeDockerState]] (for orphan reconciliation and teardown tests).
+pub fn FakeDockerState.seed_container(
+    mut st: FakeDockerState,
+    id: str,
+    image: str,
+    running: bool,
+    labels: Map<str, str>,
+) {
+    st.containers.insert(id.clone(), FakeContainerRecord {
+        id: id.clone(),
+        image: image.clone(),
+        running,
+        exit_code: 0i64,
+        labels: labels.clone(),
+        mapped_ports: Map.new(),
+        stdout: "",
+        stderr: "",
+    })
+}
+
+priv fn fake_mark_running(
+    state: std.sync.Shared<std.sync.Mutex<FakeDockerState>>,
+    id: str,
+) fails { DockerError } {
+    let ok = std.sync.Shared.with_mutex<FakeDockerState, bool>(state, { mut s =>
+        if s.containers.get_cloned(id) is .Some(rec) {
+            let updated = rec
+            updated.running = true
+            s.containers.insert(id.clone(), updated)
+            true
+        } else {
+            false
+        }
+    })
+    if !ok {
+        fail DockerError.Http(404u16, "no such container: $id")
+    }
+}
+
+priv fn fake_read_logs(
+    state: std.sync.Shared<std.sync.Mutex<FakeDockerState>>,
+    id: str,
+) -> (str, str) fails { DockerError } {
+    let found = std.sync.Shared.with_mutex<FakeDockerState, Option<(str, str)>>(state, { s =>
+        match s.containers.get_cloned(id) {
+            .Some(rec) => .Some((rec.stdout, rec.stderr)),
+            .None => .None,
+        }
+    })
+    let .Some(pair) = found else {
+        fail DockerError.Http(404u16, "no such container: $id")
+    }
+    pair
+}
+
+priv fn fake_matches_label_filters(labels: Map<str, str>, filters: Vec<str>) -> bool {
+    for flt in filters {
+        let eq = flt.find("=") catch { std.NotFound { .. } => flt.len() }
+        if eq < flt.len() {
+            let k = flt[0..eq].clone()
+            let v = flt[eq + 1u64..flt.len()].clone()
+            if labels.get_cloned(k) != .Some(v) {
+                return false
+            }
+        } else if !labels.contains(flt) {
+            return false
+        }
+    }
+    true
+}
+
+/// Deterministic in-memory `DockerEngine` test layer backed by a shared `FakeDockerState`.
+pub layer DockerEngine.Fake(state: std.sync.Shared<std.sync.Mutex<FakeDockerState>>): DockerEngine {
+    fn ping(_client: DockerClient) -> bool {
+        std.sync.Shared.with_mutex<FakeDockerState, bool>(state, { s => s.ping_ok })
+    }
+
+    fn daemon_info(_client: DockerClient) -> DockerDaemonInfo {
+        std.sync.Shared.with_mutex<FakeDockerState, DockerDaemonInfo>(state, { s => s.daemon_info.clone() })
+    }
+
+    fn ensure_image(_client: DockerClient, image: str) -> str fails { DockerError } {
+        let q = qualify_dockerhub_image(image)
+        std.sync.Shared.with_mutex<FakeDockerState, ()>(state, { mut s =>
+            s.pulled_images.push(q.clone())
+        })
+        q
+    }
+
+    fn create_container(_client: DockerClient, spec: DockerContainerSpec) -> str fails { DockerError } {
+        std.sync.Shared.with_mutex<FakeDockerState, str>(state, { mut s =>
+            let seq = s.next_seq
+            s.next_seq += 1u64
+            let id = "fake-ctr-$seq"
+            let ports: Map<str, u16> = Map.new()
+            for pb in spec.port_bindings {
+                let p = s.next_port
+                s.next_port += 1u16
+                ports.insert(pb.container_port.clone(), p)
+            }
+            s.containers.insert(id.clone(), FakeContainerRecord {
+                id: id.clone(),
+                image: spec.image.clone(),
+                running: false,
+                exit_code: 0i64,
+                labels: spec.labels.clone(),
+                mapped_ports: ports,
+                stdout: "",
+                stderr: "",
+            })
+            id
+        })
+    }
+
+    fn start_container(_client: DockerClient, id: str) fails { DockerError } {
+        fake_mark_running(state, id)?
+    }
+
+    fn stop_container(_client: DockerClient, id: str, _timeout_secs: u64) fails { DockerError } {
+        std.sync.Shared.with_mutex<FakeDockerState, ()>(state, { mut s =>
+            s.stopped_ids.push(id.clone())
+            if s.containers.get_cloned(id) is .Some(rec) {
+                let updated = rec
+                updated.running = false
+                s.containers.insert(id.clone(), updated)
+            }
+        })
+    }
+
+    fn restart_container(_client: DockerClient, id: str, _timeout_secs: u64) fails { DockerError } {
+        fake_mark_running(state, id)?
+    }
+
+    fn remove_container(_client: DockerClient, id: str, _options: DockerRemoveOptions) fails { DockerError } {
+        std.sync.Shared.with_mutex<FakeDockerState, ()>(state, { mut s =>
+            s.removed_ids.push(id.clone())
+            let _ = s.containers.remove(id)
+        })
+    }
+
+    fn inspect_container(_client: DockerClient, id: str) -> DockerInspectInfo fails { DockerError } {
+        let found = std.sync.Shared.with_mutex<FakeDockerState, Option<DockerInspectInfo>>(state, { s =>
+            match s.containers.get_cloned(id) {
+                .Some(rec) => .Some(DockerInspectInfo {
+                    id: rec.id,
+                    running: rec.running,
+                    exit_code: rec.exit_code,
+                    mapped_ports: rec.mapped_ports,
+                }),
+                .None => .None,
+            }
+        })
+        let .Some(info) = found else {
+            fail DockerError.Http(404u16, "no such container: $id")
+        }
+        info
+    }
+
+    fn wait_container(_client: DockerClient, id: str) -> DockerWaitResult fails { DockerError } {
+        let found = std.sync.Shared.with_mutex<FakeDockerState, Option<DockerWaitResult>>(state, { s =>
+            match s.containers.get_view(id) {
+                .Some(rec) => .Some(DockerWaitResult { status_code: rec.exit_code, error_message: .None }),
+                .None => .None,
+            }
+        })
+        let .Some(wr) = found else {
+            fail DockerError.Http(404u16, "no such container: $id")
+        }
+        wr
+    }
+
+    fn container_logs(_client: DockerClient, id: str) -> (str, str) fails { DockerError } {
+        fake_read_logs(state, id)?
+    }
+
+    fn container_logs_since(_client: DockerClient, id: str, _since_unix_secs: i64) -> (str, str) fails { DockerError } {
+        fake_read_logs(state, id)?
+    }
+
+    fn exec_run(_client: DockerClient, _id: str, cmd: Vec<str>, _env: Vec<str>) -> DockerExecResult fails { DockerError } {
+        std.sync.Shared.with_mutex<FakeDockerState, DockerExecResult>(state, { mut s =>
+            s.exec_commands.push(cmd.clone())
+            s.next_exec_result.clone()
+        })
+    }
+
+    fn list_containers(_client: DockerClient, all: bool, label_filters: Vec<str>) -> Vec<DockerContainerSummary> fails { DockerError } {
+        std.sync.Shared.with_mutex<FakeDockerState, Vec<DockerContainerSummary>>(state, { s =>
+            let out: Vec<DockerContainerSummary> = []
+            for rec in s.containers.values() {
+                if !all && !rec.running {
+                    continue
+                }
+                if !fake_matches_label_filters(rec.labels, label_filters) {
+                    continue
+                }
+                out.push(DockerContainerSummary {
+                    id: rec.id.clone(),
+                    names: ["/${rec.id}"],
+                    image: rec.image.clone(),
+                    state: if rec.running { "running" } else { "exited" },
+                    status: if rec.running { "Up 1 second" } else { "Exited (0)" },
+                    labels: rec.labels.clone(),
+                })
+            }
+            out
+        })
+    }
+}
+
+/// Reconciles orphaned `blood.docker.managed=true` containers through the injected [[DockerEngine]] service.
+pub fn reconcile_orphans_with_engine(
+    client: DockerClient,
+    service_filter: Option<str> = .None,
+    keep_instance: Option<str> = .None,
+) -> u64 needs { DockerEngine } {
+    let filters: Vec<str> = ["$MANAGED_LABEL=true"]
+    if service_filter is .Some(svc) {
+        if !svc.is_empty() {
+            filters.push("$SERVICE_LABEL=$svc")
+        }
+    }
+    let containers = match try DockerEngine.list_containers(client, true, filters) {
+        .Ok(cs) => cs,
+        .Err(_) => return 0u64,
+    }
+    let removed: u64 = 0u64
+    for ctr in containers {
+        if keep_instance is .Some(keep) {
+            if ctr.labels.get_cloned(INSTANCE_LABEL) == .Some(keep.clone()) {
+                continue
+            }
+        }
+        if (try DockerEngine.remove_container(client, ctr.id, DockerRemoveOptions.force_all())) is .Ok(_) {
+            removed += 1u64
+        }
+    }
+    removed
+}

@@ -1,4 +1,5 @@
 /// Pure-Blood HTTP/1.1 client over TCP for container RIE invocation, reverse proxying, and health checks.
+/// Wire formatting and parsing are delegated to `http1_*`.
 namespace docker
 
 /// Builds a wire-level HTTP/1.1 request with arbitrary extra headers.
@@ -9,43 +10,7 @@ pub fn build_http_request_with_headers(
     headers: Vec<(str, str)>,
     body: [u8],
 ) -> Vec<u8> {
-    let buf = std.bytes.Bytes.with_capacity(256u64 + body.len())
-    buf.push_str(method)
-    buf.push_str(" ")
-    buf.push_str(if path.is_empty() { "/" } else { path })
-    buf.push_str(" HTTP/1.1\r\n")
-    let has_host = false
-    let has_conn = false
-    let has_cl = false
-    for h in headers {
-        let low = ascii_lower(h.0)
-        if low == "host" { has_host = true }
-        if low == "connection" { has_conn = true }
-        if low == "content-length" { has_cl = true }
-        if low == "transfer-encoding" { continue }
-        buf.push_str(h.0)
-        buf.push_str(": ")
-        buf.push_str(h.1)
-        buf.push_str("\r\n")
-    }
-    if !has_host {
-        buf.push_str("Host: ")
-        buf.push_str(host)
-        buf.push_str("\r\n")
-    }
-    if !has_conn {
-        buf.push_str("Connection: close\r\n")
-    }
-    if !has_cl && (body.len() > 0u64 || method == "POST" || method == "PUT" || method == "PATCH") {
-        buf.push_str("Content-Length: ")
-        buf.push_u64(body.len())
-        buf.push_str("\r\n")
-    }
-    buf.push_str("\r\n")
-    if body.len() > 0u64 {
-        buf.push_bytes(body)
-    }
-    std.bytes.Bytes.into_vec(move buf)
+    http1_build_request(method, path, host, headers, body, "close")
 }
 
 /// Sends an HTTP/1.1 request to `host:port` over TCP and returns the parsed response.
