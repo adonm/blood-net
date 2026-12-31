@@ -1,0 +1,777 @@
+/// Pure-Blood generic MQTT 3.1.1 / 5.0 broker state machine.
+///
+/// The broker core owns no sockets, clocks, files, or runtime tasks: callers attach logical
+/// connections, feed decoded wire bytes with [[Broker.feed]], drain outbound bytes, and consume
+/// [[Event]] values for presence, subscription sync, or application hooks. A TCP adapter lives in
+/// the optional `tcp` package.
+namespace mqtt_broker
+
+/// Why a broker connection ended.
+@derive(Copy, Eq, Show)
+pub enum DisconnectReason {
+    ClientInitiated
+    ConnectionLost
+    ProtocolError
+    DuplicateClientId
+    ServerInitiated
+}
+
+/// Where a published message entered the broker.
+@derive(Copy, Eq, Show)
+pub enum PublishOrigin {
+    Client
+    Will
+    External
+}
+
+/// One topic filter subscription and its negotiated QoS (0 or 1).
+@derive(Eq, Show)
+pub struct Subscription {
+    pub filter: str
+    pub qos: u8,
+}
+
+/// A QoS 1 message queued for an offline persistent session.
+@derive(Eq, Show)
+pub struct QueuedMessage {
+    pub topic: str
+    pub payload: Vec<u8>
+    pub qos: u8,
+}
+
+/// Last retained message for a topic.
+@derive(Eq, Show)
+pub struct RetainedMessage {
+    pub topic: str
+    pub payload: Vec<u8>
+    pub qos: u8,
+}
+
+/// Persistent session state for one client ID.
+@derive(Eq, Show)
+pub struct Session {
+    pub client_id: str
+    pub subscriptions: Vec<Subscription>,
+    pub queued: Vec<QueuedMessage>,
+}
+
+/// Persistent broker state snapshot (sessions and retained messages).
+@derive(Eq, Show)
+pub struct Snapshot {
+    pub sessions: Map<str, Session>,
+    pub retained: Map<str, RetainedMessage>,
+}
+
+/// Generic broker event seam for host integrations (presence, bridge, shadow dispatch, logs).
+@derive(Eq, Show)
+pub enum Event {
+    Connected {
+        client_id: str,
+        session_present: bool,
+        clean_session: bool,
+    },
+    Disconnected {
+        client_id: str,
+        clean_session: bool,
+        reason: DisconnectReason,
+        will_published: bool,
+    },
+    SubscriptionsChanged {
+        client_id: str,
+        subscriptions: Vec<Subscription>,
+        online: bool,
+    },
+    Published {
+        topic: str,
+        payload: Vec<u8>,
+        qos: u8,
+        retain: bool,
+        origin: PublishOrigin,
+        client_id: Option<str>,
+    },
+}
+
+priv struct Connection {
+    id: u64,
+    client_id: str,
+    protocol_level: u8,
+    clean_session: bool,
+    connected: bool,
+    will_topic: Option<str>,
+    will_payload: Vec<u8>,
+    will_qos: u8,
+    will_retain: bool,
+    subscriptions: Vec<Subscription>,
+    next_packet_id: u16,
+    clean_disconnect: bool,
+    rx: Vec<u8>,
+    tx: Vec<u8>,
+}
+
+/// Sans-I/O MQTT broker state.
+pub struct Broker {
+    priv next_id: u64
+    priv conns: Vec<Connection>,
+    priv sessions: Map<str, Session>,
+    priv retained: Map<str, RetainedMessage>,
+    priv events: Vec<Event>,
+    priv closed: Vec<u64>,
+}
+
+/// Creates an empty broker with no sessions, retained messages, or connections.
+pub fn Broker.new() -> Broker {
+    Broker {
+        next_id: 1u64,
+        conns: [],
+        sessions: Map.new(),
+        retained: Map.new(),
+        events: [],
+        closed: [],
+    }
+}
+
+/// Allocates a new logical connection ID (usable as a poll token by socket adapters).
+pub fn Broker.attach(mut b: Broker) -> u64 {
+    let id = b.next_id
+    b.next_id += 1u64
+    b.conns.push(Connection {
+        id,
+        client_id: "",
+        protocol_level: 4u8,
+        clean_session: true,
+        connected: false,
+        will_topic: .None,
+        will_payload: [],
+        will_qos: 0u8,
+        will_retain: false,
+        subscriptions: [],
+        next_packet_id: 1u16,
+        clean_disconnect: false,
+        rx: [],
+        tx: [],
+    })
+    id
+}
+
+/// Whether a logical connection is still attached to the broker.
+pub fn Broker.is_attached(b: Broker, conn_id: u64) -> bool {
+    conn_index(b, conn_id) is .Some
+}
+
+/// Removes a connection after transport EOF/error, publishing its will unless it sent DISCONNECT.
+pub fn Broker.detach(mut b: Broker, conn_id: u64, reason: DisconnectReason) {
+    let .Some(idx) = conn_index(b, conn_id) else { return }
+    let publish_will = !b.conns[idx].clean_disconnect
+    disconnect_at(mut b, idx, publish_will, reason)
+}
+
+/// Disconnects any live client with `client_id`, optionally removing its persistent session and
+/// suppressing its will. Returns whether a live connection was closed.
+pub fn Broker.disconnect_client(
+    mut b: Broker,
+    client_id: str,
+    clean_session: bool,
+    prevent_will: bool,
+) -> bool {
+    if clean_session {
+        let _ = b.sessions.remove(client_id)
+    }
+    let .Some(idx) = find_conn_by_client_id(b, client_id) else { return false }
+    if clean_session {
+        b.conns[idx].clean_session = true
+    }
+    disconnect_at(mut b, idx, !prevent_will, .ServerInitiated)
+    true
+}
+
+/// Feeds raw MQTT bytes into a connection, processing every complete packet and buffering partial
+/// frames. Invalid packets terminate the connection and publish its will.
+pub fn Broker.feed(mut b: Broker, conn_id: u64, data: [u8]) {
+    let .Some(idx) = conn_index(b, conn_id) else { return }
+    append_bytes(mut b.conns[idx].rx, data)
+    loop {
+        let .Some(cur_idx) = conn_index(b, conn_id) else { return }
+        let level = b.conns[cur_idx].protocol_level
+        let decoded = mqtt.try_decode_packet(b.conns[cur_idx].rx, level)
+        match decoded {
+            .NeedMore => return,
+            .Invalid(_) => {
+                disconnect_at(mut b, cur_idx, true, .ProtocolError)
+                return
+            },
+            .Decoded { packet, consumed } => {
+                let rem: Vec<u8> = []
+                for k in consumed..b.conns[cur_idx].rx.len() {
+                    rem.push(b.conns[cur_idx].rx[k])
+                }
+                b.conns[cur_idx].rx = rem
+                if !handle_packet(mut b, conn_id, packet) {
+                    return
+                }
+            },
+        }
+    }
+}
+
+/// Publishes a message from the host/service side (bridge, HTTP API, simulator, tests).
+pub fn Broker.publish(mut b: Broker, topic: str, payload: [u8], qos: u8, retain: bool) {
+    broker_publish(mut b, topic, payload, qos, retain, .External, .None)
+}
+
+/// Returns a copy of the pending outbound bytes for a connection without consuming them.
+pub fn Broker.outbound(b: Broker, conn_id: u64) -> Vec<u8> {
+    let .Some(idx) = conn_index(b, conn_id) else { return [] }
+    b.conns[idx].tx.clone()
+}
+
+/// Consumes `count` outbound bytes from the front of a connection's transmit queue.
+pub fn Broker.consume_outbound(mut b: Broker, conn_id: u64, count: u64) {
+    let .Some(idx) = conn_index(b, conn_id) else { return }
+    if count == 0u64 || b.conns[idx].tx.is_empty() {
+        return
+    }
+    if count >= b.conns[idx].tx.len() {
+        b.conns[idx].tx.clear()
+        return
+    }
+    let rem: Vec<u8> = []
+    for i in count..b.conns[idx].tx.len() {
+        rem.push(b.conns[idx].tx[i])
+    }
+    b.conns[idx].tx = rem
+}
+
+/// Drains and returns all pending outbound bytes for a connection.
+pub fn Broker.take_outbound(mut b: Broker, conn_id: u64) -> Vec<u8> {
+    let .Some(idx) = conn_index(b, conn_id) else { return [] }
+    let out = b.conns[idx].tx.clone()
+    b.conns[idx].tx.clear()
+    out
+}
+
+/// Drains and returns connection IDs closed by the broker (duplicate client ID, DISCONNECT,
+/// protocol error, will/EOF detach, or server-side disconnect/error).
+pub fn Broker.take_closed(mut b: Broker) -> Vec<u64> {
+    std.mem.take(mut b.closed)
+}
+
+/// Drains and returns events since the previous call.
+pub fn Broker.drain_events(mut b: Broker) -> Vec<Event> {
+    std.mem.take(mut b.events)
+}
+
+/// Attached connection IDs in allocation order.
+pub fn Broker.connection_ids(b: Broker) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for c in b.conns {
+        out.push(c.id)
+    }
+    out
+}
+
+/// Number of currently attached logical connections.
+pub fn Broker.connection_count(b: Broker) -> u64 {
+    b.conns.len()
+}
+
+/// Connected client ID for a logical connection, if it completed CONNECT.
+pub fn Broker.client_id(b: Broker, conn_id: u64) -> Option<str> {
+    let .Some(idx) = conn_index(b, conn_id) else { return .None }
+    if !b.conns[idx].connected {
+        return .None
+    }
+    .Some(b.conns[idx].client_id.clone())
+}
+
+/// Whether `client_id` currently has a live connection.
+pub fn Broker.is_online(b: Broker, client_id: str) -> bool {
+    is_client_online(b, client_id)
+}
+
+/// Connected client IDs in connection order.
+pub fn Broker.online_clients(b: Broker) -> Vec<str> {
+    let out: Vec<str> = []
+    for c in b.conns {
+        if c.connected && !c.client_id.is_empty() {
+            out.push(c.client_id.clone())
+        }
+    }
+    out
+}
+
+/// Copy of all persistent sessions keyed by client ID.
+pub fn Broker.sessions(b: Broker) -> Map<str, Session> {
+    b.sessions.clone()
+}
+
+/// Copy of one persistent session.
+pub fn Broker.session(b: Broker, client_id: str) -> Option<Session> {
+    match b.sessions.lookup_str(client_id) {
+        .Some(sess) => .Some(sess.clone()),
+        .None => .None,
+    }
+}
+
+/// Copy of all known client subscriptions: persistent sessions plus live clean-session clients.
+pub fn Broker.subscriptions(b: Broker) -> Map<str, Vec<Subscription>> {
+    let out: Map<str, Vec<Subscription>> = Map.new()
+    for pair in b.sessions.entries() {
+        let _ = out.put(pair.0.clone(), copy_subs(pair.1.subscriptions))
+    }
+    for c in b.conns {
+        if c.connected && !c.client_id.is_empty() {
+            let _ = out.put(c.client_id.clone(), copy_subs(c.subscriptions))
+        }
+    }
+    out
+}
+
+/// Copy of the active or persisted subscriptions for one client ID.
+pub fn Broker.client_subscriptions(b: Broker, client_id: str) -> Vec<Subscription> {
+    let .Some(idx) = find_conn_by_client_id(b, client_id) else {
+        let .Some(sess) = b.sessions.lookup_str(client_id) else { return [] }
+        return copy_subs(sess.subscriptions)
+    }
+    copy_subs(b.conns[idx].subscriptions)
+}
+
+/// Copy of all retained messages keyed by topic.
+pub fn Broker.retained(b: Broker) -> Map<str, RetainedMessage> {
+    b.retained.clone()
+}
+
+/// Copy of the retained message for `topic`, if any.
+pub fn Broker.retained_message(b: Broker, topic: str) -> Option<RetainedMessage> {
+    match b.retained.lookup_str(topic) {
+        .Some(msg) => .Some(msg.clone()),
+        .None => .None,
+    }
+}
+
+/// Copy of persistent sessions and retained messages for host-side WAL/checkpoint storage.
+pub fn Broker.snapshot(b: Broker) -> Snapshot {
+    Snapshot { sessions: b.sessions.clone(), retained: b.retained.clone() }
+}
+
+/// Restores persistent sessions and retained messages from a snapshot.
+pub fn Broker.restore(mut b: Broker, snapshot: Snapshot) {
+    b.sessions = snapshot.sessions.clone()
+    b.retained = snapshot.retained.clone()
+}
+
+priv fn conn_index(b: Broker, conn_id: u64) -> Option<u64> {
+    for i in 0u64..b.conns.len() {
+        if b.conns[i].id == conn_id {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn find_conn_by_client_id(b: Broker, client_id: str) -> Option<u64> {
+    for i in 0u64..b.conns.len() {
+        if b.conns[i].connected && b.conns[i].client_id == client_id {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn is_client_online(b: Broker, client_id: str) -> bool {
+    find_conn_by_client_id(b, client_id) is .Some
+}
+
+priv fn append_bytes(mut dst: Vec<u8>, src: [u8]) {
+    for i in 0u64..src.len() {
+        dst.push(src[i])
+    }
+}
+
+priv fn copy_subs(subs: [Subscription]) -> Vec<Subscription> {
+    let out: Vec<Subscription> = []
+    for i in 0u64..subs.len() {
+        out.push(Subscription { filter: subs[i].filter.clone(), qos: subs[i].qos })
+    }
+    out
+}
+
+priv fn copy_queued(msgs: [QueuedMessage]) -> Vec<QueuedMessage> {
+    let out: Vec<QueuedMessage> = []
+    for i in 0u64..msgs.len() {
+        let copy_p: Vec<u8> = []
+        append_bytes(mut copy_p, msgs[i].payload)
+        out.push(QueuedMessage {
+            topic: msgs[i].topic.clone(),
+            payload: copy_p,
+            qos: msgs[i].qos,
+        })
+    }
+    out
+}
+
+priv fn next_packet_id(mut conn: Connection) -> u16 {
+    let pid = conn.next_packet_id
+    conn.next_packet_id = if pid == 0xFFFFu16 || pid == 0u16 { 1u16 } else { pid + 1u16 }
+    if pid == 0u16 { 1u16 } else { pid }
+}
+
+priv fn upsert_sub(mut subs: Vec<Subscription>, filter: str, qos: u8) {
+    for i in 0u64..subs.len() {
+        if subs[i].filter == filter {
+            subs[i] = Subscription { filter: filter.clone(), qos }
+            return
+        }
+    }
+    subs.push(Subscription { filter: filter.clone(), qos })
+}
+
+priv fn remove_sub(mut subs: Vec<Subscription>, filter: str) {
+    let keep: Vec<Subscription> = []
+    for i in 0u64..subs.len() {
+        if subs[i].filter != filter {
+            keep.push(Subscription { filter: subs[i].filter.clone(), qos: subs[i].qos })
+        }
+    }
+    subs = keep
+}
+
+priv fn matching_sub_qos(subs: [Subscription], topic: str) -> Option<u8> {
+    let best: Option<u8> = .None
+    for i in 0u64..subs.len() {
+        if mqtt.topic_matches(subs[i].filter, topic) {
+            let q = subs[i].qos
+            best = match best {
+                .Some(prev) => if q > prev { .Some(q) } else { .Some(prev) },
+                .None => .Some(q),
+            }
+        }
+    }
+    best
+}
+
+priv fn sync_subscriptions(
+    mut b: Broker,
+    client_id: str,
+    subs: [Subscription],
+    online: bool,
+) {
+    b.events.push(.SubscriptionsChanged {
+        client_id: client_id.clone(),
+        subscriptions: copy_subs(subs),
+        online,
+    })
+}
+
+priv fn persist_and_sync_conn_subs(mut b: Broker, idx: u64) {
+    let cid = b.conns[idx].client_id.clone()
+    let cur_subs = copy_subs(b.conns[idx].subscriptions)
+    if !cid.is_empty() && !b.conns[idx].clean_session {
+        let existing_q = match b.sessions.lookup_str(cid) {
+            .Some(s) => s.queued.clone(),
+            .None => [],
+        }
+        let _ = b.sessions.put(cid.clone(), Session {
+            client_id: cid.clone(),
+            subscriptions: copy_subs(cur_subs),
+            queued: existing_q,
+        })
+    }
+    sync_subscriptions(mut b, cid, cur_subs, true)
+}
+
+priv fn broker_publish(
+    mut b: Broker,
+    topic: str,
+    payload: [u8],
+    qos: u8,
+    retain: bool,
+    origin: PublishOrigin,
+    source_client_id: Option<str>,
+) {
+    let body: Vec<u8> = []
+    append_bytes(mut body, payload)
+
+    b.events.push(.Published {
+        topic: topic.clone(),
+        payload: body.clone(),
+        qos,
+        retain,
+        origin,
+        client_id: source_client_id.clone(),
+    })
+
+    if retain {
+        if body.is_empty() {
+            let _ = b.retained.remove(topic)
+        } else {
+            let _ = b.retained.put(topic.clone(), RetainedMessage {
+                topic: topic.clone(),
+                payload: body.clone(),
+                qos,
+            })
+        }
+    }
+
+    // Fan out to online subscribers.
+    for i in 0u64..b.conns.len() {
+        if !b.conns[i].connected {
+            continue
+        }
+        if matching_sub_qos(b.conns[i].subscriptions, topic) is .Some(sub_qos) {
+            let eff_qos: u8 = if qos < sub_qos { qos } else { sub_qos }
+            let pid: u16 = if eff_qos > 0u8 { next_packet_id(mut b.conns[i]) } else { 0u16 }
+            let pkt = mqtt.encode_publish(
+                b.conns[i].protocol_level,
+                topic,
+                body,
+                eff_qos,
+                false,
+                pid,
+            )
+            append_bytes(mut b.conns[i].tx, pkt)
+        }
+    }
+
+    // Queue QoS 1 messages for offline persistent sessions.
+    if qos >= 1u8 {
+        let keys: Vec<str> = []
+        for pair in b.sessions.entries() {
+            keys.push(pair.0.clone())
+        }
+        for cid in keys {
+            if is_client_online(b, cid) {
+                continue
+            }
+            if b.sessions.lookup_str(cid) is .Some(sess) {
+                if matching_sub_qos(sess.subscriptions, topic) is .Some(sub_qos) {
+                    if sub_qos >= 1u8 {
+                        let updated = sess.clone()
+                        updated.queued.push(QueuedMessage {
+                            topic: topic.clone(),
+                            payload: body.clone(),
+                            qos: 1u8,
+                        })
+                        let _ = b.sessions.put(cid.clone(), updated)
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn disconnect_at(
+    mut b: Broker,
+    idx: u64,
+    publish_will: bool,
+    reason: DisconnectReason,
+) {
+    let .Ok(conn) = try b.conns.swap_remove(idx) else { return }
+    let was_connected = conn.connected
+    let cid = conn.client_id.clone()
+    let clean = conn.clean_session
+    let will_topic = conn.will_topic.clone()
+    let will_payload = conn.will_payload.clone()
+    let will_qos = conn.will_qos
+    let will_retain = conn.will_retain
+    let saved_subs = copy_subs(conn.subscriptions)
+    b.closed.push(conn.id)
+
+    if !was_connected || cid.is_empty() {
+        return
+    }
+
+    if clean {
+        let _ = b.sessions.remove(cid)
+        sync_subscriptions(mut b, cid, [], false)
+    } else {
+        let existing_q = match b.sessions.lookup_str(cid) {
+            .Some(s) => s.queued.clone(),
+            .None => [],
+        }
+        let _ = b.sessions.put(cid.clone(), Session {
+            client_id: cid.clone(),
+            subscriptions: copy_subs(saved_subs),
+            queued: existing_q,
+        })
+        sync_subscriptions(mut b, cid, saved_subs, false)
+    }
+
+    let will_published = publish_will && will_topic is .Some(wt) && !wt.is_empty()
+    if publish_will {
+        if will_topic is .Some(wt) && !wt.is_empty() {
+            broker_publish(
+                mut b,
+                wt,
+                will_payload,
+                will_qos,
+                will_retain,
+                .Will,
+                .Some(cid.clone()),
+            )
+        }
+    }
+    b.events.push(.Disconnected {
+        client_id: cid,
+        clean_session: clean,
+        reason,
+        will_published,
+    })
+}
+
+priv fn handle_packet(mut b: Broker, conn_id: u64, packet: mqtt.Packet) -> bool {
+    match packet {
+        .Connect {
+            protocol_level,
+            client_id,
+            clean_session,
+            keep_alive: _,
+            will_topic,
+            will_payload,
+            will_qos,
+            will_retain,
+        } => {
+            let .Some(cur_idx) = conn_index(b, conn_id) else { return false }
+            if b.conns[cur_idx].connected {
+                disconnect_at(mut b, cur_idx, true, .ProtocolError)
+                return false
+            }
+            let eff_cid = if client_id.is_empty() {
+                let id = b.conns[cur_idx].id
+                "anon-$id"
+            } else {
+                client_id.clone()
+            }
+            // Replace any existing connection with the same client ID.
+            if find_conn_by_client_id(b, eff_cid) is .Some(old_idx) {
+                if b.conns[old_idx].id != conn_id {
+                    disconnect_at(mut b, old_idx, false, .DuplicateClientId)
+                }
+            }
+            let .Some(cur_idx) = conn_index(b, conn_id) else { return false }
+            b.conns[cur_idx].connected = true
+            b.conns[cur_idx].protocol_level = protocol_level
+            b.conns[cur_idx].client_id = eff_cid.clone()
+            b.conns[cur_idx].clean_session = clean_session
+            b.conns[cur_idx].will_topic = will_topic.clone()
+            b.conns[cur_idx].will_payload = will_payload.clone()
+            b.conns[cur_idx].will_qos = will_qos
+            b.conns[cur_idx].will_retain = will_retain
+
+            let session_present = false
+            let queued: Vec<QueuedMessage> = []
+            if clean_session {
+                let _ = b.sessions.remove(eff_cid)
+                b.conns[cur_idx].subscriptions = []
+            } else if b.sessions.lookup_str(eff_cid) is .Some(prev_sess) {
+                session_present = true
+                b.conns[cur_idx].subscriptions = copy_subs(prev_sess.subscriptions)
+                queued = copy_queued(prev_sess.queued)
+                let updated = prev_sess.clone()
+                updated.queued = []
+                let _ = b.sessions.put(eff_cid.clone(), updated)
+            } else {
+                let _ = b.sessions.put(eff_cid.clone(), Session {
+                    client_id: eff_cid.clone(),
+                    subscriptions: [],
+                    queued: [],
+                })
+            }
+
+            let ack = mqtt.encode_connack(protocol_level, session_present, 0u8)
+            append_bytes(mut b.conns[cur_idx].tx, ack)
+            b.events.push(.Connected {
+                client_id: eff_cid.clone(),
+                session_present,
+                clean_session,
+            })
+            let cur_subs = copy_subs(b.conns[cur_idx].subscriptions)
+            sync_subscriptions(mut b, eff_cid, cur_subs, true)
+
+            for qm in queued {
+                let pid = next_packet_id(mut b.conns[cur_idx])
+                let pkt = mqtt.encode_publish(
+                    protocol_level,
+                    qm.topic,
+                    qm.payload,
+                    qm.qos,
+                    false,
+                    pid,
+                )
+                append_bytes(mut b.conns[cur_idx].tx, pkt)
+            }
+            true
+        },
+        .Subscribe { packet_id, filters } => {
+            let .Some(cur_idx) = conn_index(b, conn_id) else { return false }
+            let granted: Vec<u8> = []
+            for f in filters {
+                upsert_sub(mut b.conns[cur_idx].subscriptions, f.0, f.1)
+                granted.push(f.1)
+            }
+            persist_and_sync_conn_subs(mut b, cur_idx)
+            let suback = mqtt.encode_suback(b.conns[cur_idx].protocol_level, packet_id, granted)
+            append_bytes(mut b.conns[cur_idx].tx, suback)
+
+            // Deliver matching retained messages.
+            for f in filters {
+                for pair in b.retained.entries() {
+                    let ent = pair.1
+                    if mqtt.topic_matches(f.0, ent.topic) {
+                        let eff_qos: u8 = if ent.qos < f.1 { ent.qos } else { f.1 }
+                        let pid: u16 = if eff_qos > 0u8 { next_packet_id(mut b.conns[cur_idx]) } else { 0u16 }
+                        let pkt = mqtt.encode_publish(
+                            b.conns[cur_idx].protocol_level,
+                            ent.topic,
+                            ent.payload,
+                            eff_qos,
+                            true,
+                            pid,
+                        )
+                        append_bytes(mut b.conns[cur_idx].tx, pkt)
+                    }
+                }
+            }
+            true
+        },
+        .Unsubscribe { packet_id, filters } => {
+            let .Some(cur_idx) = conn_index(b, conn_id) else { return false }
+            for flt in filters {
+                remove_sub(mut b.conns[cur_idx].subscriptions, flt)
+            }
+            persist_and_sync_conn_subs(mut b, cur_idx)
+            let unsuback = mqtt.encode_unsuback(
+                b.conns[cur_idx].protocol_level,
+                packet_id,
+                filters.len(),
+            )
+            append_bytes(mut b.conns[cur_idx].tx, unsuback)
+            true
+        },
+        .Publish { topic, qos, retain, dup: _, packet_id, payload } => {
+            let .Some(cur_idx) = conn_index(b, conn_id) else { return false }
+            if qos == 1u8 {
+                let puback = mqtt.encode_puback(packet_id)
+                append_bytes(mut b.conns[cur_idx].tx, puback)
+            }
+            let source: Option<str> = if b.conns[cur_idx].connected {
+                .Some(b.conns[cur_idx].client_id.clone())
+            } else {
+                .None
+            }
+            broker_publish(mut b, topic, payload, qos, retain, .Client, source)
+            true
+        },
+        .PubAck { packet_id: _ } => true,
+        .PingReq => {
+            let .Some(cur_idx) = conn_index(b, conn_id) else { return false }
+            append_bytes(mut b.conns[cur_idx].tx, mqtt.encode_pingresp())
+            true
+        },
+        .Disconnect { reason_code: _ } => {
+            let .Some(cur_idx) = conn_index(b, conn_id) else { return false }
+            b.conns[cur_idx].clean_disconnect = true
+            disconnect_at(mut b, cur_idx, false, .ClientInitiated)
+            false
+        },
+    }
+}

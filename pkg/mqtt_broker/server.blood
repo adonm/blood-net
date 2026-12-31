@@ -1,0 +1,275 @@
+/// Optional non-blocking TCP adapter for [[Broker]] using `std.sys.Net`, `std.sys.Poll`, and `std.tasks`.
+namespace mqtt_broker
+
+priv linear struct ServerConn {
+    priv id: u64,
+    priv fd: std.os.Fd,
+}
+
+/// Bound TCP MQTT broker ready to run inside a structured `scope { fork { ... } }` task.
+pub linear struct Server {
+    pub port: u16,
+    priv listener: std.os.Fd,
+    priv broker: std.sync.Shared<std.sync.Mutex<Broker>>,
+}
+
+priv fn parse_server_ipv4(host: str) -> std.sys.Ipv4Addr {
+    let h = host.trim()
+    if h.is_empty() || h == "*" || h == "0.0.0.0" {
+        return std.sys.Ipv4Addr.UNSPECIFIED
+    }
+    if h == "localhost" {
+        return std.sys.Ipv4Addr.LOCALHOST
+    }
+    std.sys.Ipv4Addr.parse(h) catch {
+        std.Malformed { .. } => std.sys.Ipv4Addr.UNSPECIFIED,
+    }
+}
+
+/// Binds a TCP listener synchronously. The caller owns the broker shared handle and can use it
+/// concurrently (for example, host HTTP APIs calling `Broker.publish` or `Broker.disconnect_client`).
+pub fn Server.bind(
+    host: str,
+    port: u16,
+    broker: view std.sync.Shared<std.sync.Mutex<Broker>>,
+) -> Option<Server> needs { std.sys.Net } {
+    let addr = std.sys.SocketAddr.V4 { ip: parse_server_ipv4(host), port }
+    let opts = std.sys.ListenOptions {
+        reuse_addr: true,
+        reuse_port: false,
+        backlog: 128i32,
+        v6_only: .None,
+    }
+    let listener_res: Result<std.os.Fd, std.sys.IoError> = try std.sys.Net.listen(addr, opts)
+    let listener = match move listener_res {
+        .Ok(fd) => move fd,
+        .Err(_) => return .None,
+    }
+    let bound_port = match try std.sys.Net.local_port(listener) {
+        .Ok(p) => p,
+        .Err(_) => port,
+    }
+    .Some(Server {
+        port: bound_port,
+        listener: move listener,
+        broker: std.sync.Shared.share(broker),
+    })
+}
+
+/// Closes a bound-but-unstarted server and releases its broker handle.
+pub fn Server.close(move s: Server) needs { std.sys.Net } {
+    let Server { port: _, listener, broker } = move s
+    match try std.sys.Net.close(move listener) { .Ok(_) => (), .Err(_) => () }
+    std.sync.Shared.release_mutex<Broker>(move broker)
+}
+
+priv fn close_conn(move c: ServerConn, mut poller: std.sys.Poller) needs { std.sys.Net, std.sys.Poll } {
+    let ServerConn { id: _, fd } = move c
+    match try std.sys.Poll.deregister_fd(mut poller, fd.borrow()) { .Ok(_) => (), .Err(_) => () }
+    match try std.sys.Net.close(move fd) { .Ok(_) => (), .Err(_) => () }
+}
+
+priv fn close_all(move conns: Vec<ServerConn>, mut poller: std.sys.Poller) needs { std.sys.Net, std.sys.Poll } {
+    std.Vec.drain_with<ServerConn>(move conns, { move c => close_conn(move c, mut poller) })
+}
+
+priv fn server_conn_index(conns: Vec<ServerConn>, id: u64) -> Option<u64> {
+    for i in 0u64..conns.len() {
+        if conns[i].id == id {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn accept_pending(
+    listener: std.os.Fd,
+    broker: view std.sync.Shared<std.sync.Mutex<Broker>>,
+    mut conns: Vec<ServerConn>,
+    mut poller: std.sys.Poller,
+) needs { std.sys.Net, std.sys.Poll } {
+    loop {
+        let acc: Result<std.os.Fd, std.sys.IoError> = try std.sys.Net.accept_nonblocking(listener)
+        match move acc {
+            .Ok(client_fd) => {
+                match try std.sys.Net.set_nonblocking(client_fd, true) { .Ok(_) => (), .Err(_) => () }
+                let id = std.sync.Shared.with_mutex<Broker, u64>(broker, { mut b => b.attach() })
+                if (try std.sys.Poll.register_fd(
+                    mut poller,
+                    client_fd.borrow(),
+                    std.sys.Token { raw: id },
+                    std.sys.Interest.of(.Readable),
+                )) is .Ok(_) {
+                    conns.push(ServerConn { id, fd: move client_fd })
+                } else {
+                    std.sync.Shared.with_mutex<Broker, ()>(broker, { mut b => b.detach(id, .ConnectionLost) })
+                    match try std.sys.Net.close(move client_fd) { .Ok(_) => (), .Err(_) => () }
+                }
+            },
+            .Err(_) => break,
+        }
+    }
+}
+
+priv fn reap_closed(
+    broker: view std.sync.Shared<std.sync.Mutex<Broker>>,
+    mut conns: Vec<ServerConn>,
+    mut poller: std.sys.Poller,
+) needs { std.sys.Net, std.sys.Poll } {
+    let closed = std.sync.Shared.with_mutex<Broker, Vec<u64>>(broker, { mut b => b.take_closed() })
+    for id in closed {
+        if server_conn_index(conns, id) is .Some(idx) {
+            match try conns.swap_remove(idx) {
+                .Ok(conn) => close_conn(move conn, mut poller),
+                .Err(_) => (),
+            }
+        }
+    }
+}
+
+priv fn flush_all(
+    broker: view std.sync.Shared<std.sync.Mutex<Broker>>,
+    mut conns: Vec<ServerConn>,
+    mut poller: std.sys.Poller,
+) needs { std.sys.Net, std.sys.Poll } {
+    reap_closed(broker, mut conns, mut poller)
+    let i: u64 = 0u64
+    while i < conns.len() {
+        let id = conns[i].id
+        let done = false
+        let removed = false
+        while !done {
+            let tx = std.sync.Shared.with_mutex<Broker, Vec<u8>>(broker, { mut b => b.outbound(id) })
+            if tx.is_empty() {
+                done = true
+            } else {
+                let total = tx.len()
+                let bytes = std.bytes.Bytes.from_vec(move tx)
+                let sent: Result<u64, std.sys.IoError> = try std.sys.Net.send_from(conns[i].fd, bytes, 0u64)
+                match sent {
+                    .Ok(n) => {
+                        if n == 0u64 {
+                            done = true
+                        } else {
+                            std.sync.Shared.with_mutex<Broker, ()>(broker, { mut b => b.consume_outbound(id, n) })
+                            if n >= total {
+                                done = true
+                            }
+                        }
+                    },
+                    .Err(err) => {
+                        if err.kind is .WouldBlock {
+                            done = true
+                        } else {
+                            std.sync.Shared.with_mutex<Broker, ()>(broker, { mut b => b.detach(id, .ConnectionLost) })
+                            match try conns.swap_remove(i) {
+                                .Ok(conn) => close_conn(move conn, mut poller),
+                                .Err(_) => (),
+                            }
+                            removed = true
+                            done = true
+                        }
+                    },
+                }
+            }
+        }
+        if !removed {
+            i += 1u64
+        }
+    }
+    reap_closed(broker, mut conns, mut poller)
+}
+
+priv fn handle_event(
+    broker: view std.sync.Shared<std.sync.Mutex<Broker>>,
+    mut conns: Vec<ServerConn>,
+    id: u64,
+    readable: bool,
+    closed: bool,
+) needs { std.sys.Net } {
+    let eof = false
+    if readable {
+        loop {
+            let .Some(cidx) = server_conn_index(conns, id) else { break }
+            let chunk = std.bytes.Bytes.with_capacity(4096u64)
+            let got: Result<u64, std.sys.IoError> = try std.sys.Net.recv_upto(conns[cidx].fd, mut chunk, 4096u64)
+            match got {
+                .Ok(n) => {
+                    if n == 0u64 {
+                        eof = true
+                        break
+                    }
+                    let still_attached = std.sync.Shared.with_mutex<Broker, bool>(broker, { mut b =>
+                        b.feed(id, chunk.view_of())
+                        b.is_attached(id)
+                    })
+                    if !still_attached {
+                        break
+                    }
+                },
+                .Err(err) => {
+                    if err.kind is .WouldBlock {
+                        break
+                    }
+                    eof = true
+                    break
+                },
+            }
+        }
+    }
+    let is_attached = std.sync.Shared.with_mutex<Broker, bool>(broker, { b => b.is_attached(id) })
+    if (eof || closed) && is_attached {
+        std.sync.Shared.with_mutex<Broker, ()>(broker, { mut b => b.detach(id, .ConnectionLost) })
+    }
+}
+
+/// Runs the broker accept/poll loop cooperatively until `cancel` fires or the enclosing task
+/// scope is cancelled. Poll waits are sliced at 100 ms so external shared-broker publishes flush.
+pub fn Server.run(
+    move server: Server,
+    cancel: std.tasks.CancelSource,
+) needs { std.sys.Net, std.sys.Poll, std.tasks.Tasks } {
+    let Server { port: _, listener, broker } = move server
+    defer std.sync.Shared.release_mutex<Broker>(move broker)
+
+    let poller_res: Result<std.sys.Poller, std.sys.IoError> = try std.sys.Poll.open()
+    let poller = match move poller_res {
+        .Ok(p) => move p,
+        .Err(_) => {
+            match try std.sys.Net.close(move listener) { .Ok(_) => (), .Err(_) => () }
+            return
+        },
+    }
+    match try std.sys.Net.set_nonblocking(listener, true) { .Ok(_) => (), .Err(_) => () }
+    match try std.sys.Poll.register_fd(
+        mut poller,
+        listener.borrow(),
+        std.sys.Token { raw: 0u64 },
+        std.sys.Interest.of(.Readable),
+    ) { .Ok(_) => (), .Err(_) => () }
+
+    let conns: Vec<ServerConn> = []
+    let events: Vec<std.sys.PollEvent> = []
+    let cancel_tok = cancel.token()
+
+    loop {
+        if cancel.is_cancelled() || cancel_tok.is_cancelled() || std.tasks.scope_cancelled() {
+            break
+        }
+        events.clear()
+        match try std.sys.Poll.wait(mut poller, mut events, .Some(100_000_000u64)) { .Ok(_) => (), .Err(_) => () }
+        for ev in events {
+            if ev.token.raw == 0u64 {
+                accept_pending(listener, broker, mut conns, mut poller)
+            } else {
+                handle_event(broker, mut conns, ev.token.raw, ev.readable, ev.hangup || ev.error)
+            }
+        }
+        flush_all(broker, mut conns, mut poller)
+    }
+
+    close_all(move conns, mut poller)
+    match try std.sys.Poll.deregister_fd(mut poller, listener.borrow()) { .Ok(_) => (), .Err(_) => () }
+    match try std.sys.Net.close(move listener) { .Ok(_) => (), .Err(_) => () }
+    match try std.sys.Poll.close(mut poller) { .Ok(_) => (), .Err(_) => () }
+}

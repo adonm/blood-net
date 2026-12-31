@@ -1,0 +1,74 @@
+/// Live loopback TCP adapter test for [[Server]].
+namespace mqtt_broker
+
+priv fn net_recv_exact(fd: std.os.Fd, need: u64) -> Vec<u8> needs { std.sys.Net } {
+    let out: Vec<u8> = []
+    while out.len() < need {
+        let chunk = std.bytes.Bytes.with_capacity(need - out.len())
+        let got: Result<u64, std.sys.IoError> = try std.sys.Net.recv_upto(fd, mut chunk, need - out.len())
+        match got {
+            .Ok(n) => {
+                if n == 0u64 { break }
+                let v = chunk.view_of()
+                for i in 0u64..v.len() { out.push(v[i]) }
+            },
+            .Err(_) => break,
+        }
+    }
+    out
+}
+
+test "tcp Server accepts loops back connect subscribe and external publish" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let broker = std.sync.Shared.new_mutex<Broker>(Broker.new())
+        defer std.sync.Shared.release_mutex<Broker>(move broker)
+        let .Some(server) = Server.bind("127.0.0.1", 0u16, broker) else { assert false; return }
+        assert server.port != 0u16
+        let port = server.port
+        let server_box = std.sync.Mutex.new<Option<Server>>(.Some(move server))
+        let cancel = std.tasks.CancelSource.new()
+        defer std.tasks.CancelSource.close(move cancel)
+        scope {
+            let task = fork {
+                let taken = server_box.with({ mut opt => std.mem.replace(mut opt, .None) })
+                if move taken is .Some(s) {
+                    s.run(cancel)
+                }
+            }
+            defer {
+                cancel.cancel()
+                task.join_ok()
+                if move (std.sync.Mutex.into_inner(move server_box)) is .Some(s) { s.close() }
+            }
+
+            let addr = std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr.from_bits(0x7f00_0001u32), port }
+            let conn_res: Result<std.os.Fd, std.sys.IoError> = try std.sys.Net.connect(addr, .None)
+            let .Ok(fd) = move conn_res else { assert false; return }
+            defer { match try std.sys.Net.close(move fd) { .Ok(_) => (), .Err(_) => () } }
+
+            let connect: Vec<u8> = [
+                0x10u8, 15u8, 0x00u8, 0x04u8, 'M', 'Q', 'T', 'T',
+                0x04u8, 0x02u8, 0x00u8, 60u8, 0x00u8, 0x03u8, 't', 'c', 'p',
+            ]
+            assert (try std.sys.Net.send(fd, connect)) is .Ok(_)
+            assert net_recv_exact(fd, 4u64) == [0x20u8, 0x02u8, 0x00u8, 0x00u8]
+
+            let sub: Vec<u8> = [
+                0x82u8, 8u8, 0x00u8, 0x01u8,
+                0x00u8, 0x03u8, 't', '/', '1', 0x00u8,
+            ]
+            assert (try std.sys.Net.send(fd, sub)) is .Ok(_)
+            assert net_recv_exact(fd, 5u64) == [0x90u8, 0x03u8, 0x00u8, 0x01u8, 0x00u8]
+
+            // Host-side publish into the shared broker reaches the live client.
+            std.sync.Shared.with_mutex<Broker, ()>(broker, { mut b =>
+                b.publish("t/1", std.bytes.of_str("hi"), 0u8, false)
+            })
+            let expected = mqtt.encode_publish(4u8, "t/1", std.bytes.of_str("hi"), 0u8, false, 0u16)
+            assert net_recv_exact(fd, expected.len()) == expected
+
+            assert (try std.sys.Net.send(fd, [0xC0u8, 0x00u8])) is .Ok(_)
+            assert net_recv_exact(fd, 2u64) == mqtt.encode_pingresp()
+        }
+    }
+}

@@ -1,0 +1,368 @@
+/// Focused pure-core tests for the MQTT broker state machine.
+namespace mqtt_broker
+
+priv fn test_push_u16(mut out: Vec<u8>, val: u16) {
+    out.push(((val >> 8u16) & 0xFFu16).to_u8())
+    out.push((val & 0xFFu16).to_u8())
+}
+
+priv fn test_push_bytes(mut out: Vec<u8>, bytes: [u8]) {
+    test_push_u16(mut out, bytes.len().to_u16())
+    for i in 0u64..bytes.len() {
+        out.push(bytes[i])
+    }
+}
+
+priv fn test_push_str(mut out: Vec<u8>, text: str) {
+    test_push_bytes(mut out, std.bytes.of_str(text))
+}
+
+priv fn test_packet(first: u8, body: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = [first]
+    let x = body.len()
+    loop {
+        let byte: u8 = (x & 0x7Fu64).to_u8()
+        x >>= 7u64
+        if x > 0u64 {
+            out.push(byte | 0x80u8)
+        } else {
+            out.push(byte)
+            break
+        }
+    }
+    for i in 0u64..body.len() {
+        out.push(body[i])
+    }
+    out
+}
+
+priv fn test_connect_level(level: u8, client_id: str, clean_session: bool) -> Vec<u8> {
+    let body: Vec<u8> = []
+    test_push_str(mut body, "MQTT")
+    body.push(level)
+    body.push(if clean_session { 0x02u8 } else { 0x00u8 })
+    test_push_u16(mut body, 60u16)
+    if level == 5u8 {
+        body.push(0x00u8)
+    }
+    test_push_str(mut body, client_id)
+    test_packet(0x10u8, body)
+}
+
+priv fn test_connect(client_id: str, clean_session: bool) -> Vec<u8> {
+    test_connect_level(4u8, client_id, clean_session)
+}
+
+priv fn test_connect_with_will(
+    client_id: str,
+    clean_session: bool,
+    will_topic: str,
+    will_payload: str,
+    will_qos: u8,
+    will_retain: bool,
+) -> Vec<u8> {
+    let body: Vec<u8> = []
+    test_push_str(mut body, "MQTT")
+    body.push(4u8)
+    let flags: u8 = 0x04u8 | (if clean_session { 0x02u8 } else { 0x00u8 }) | ((will_qos & 0x03u8) << 3u8) | (if will_retain { 0x20u8 } else { 0x00u8 })
+    body.push(flags)
+    test_push_u16(mut body, 60u16)
+    test_push_str(mut body, client_id)
+    test_push_str(mut body, will_topic)
+    test_push_bytes(mut body, std.bytes.of_str(will_payload))
+    test_packet(0x10u8, body)
+}
+
+priv fn test_subscribe_level(level: u8, packet_id: u16, filters: Vec<(str, u8)>) -> Vec<u8> {
+    let body: Vec<u8> = []
+    test_push_u16(mut body, packet_id)
+    if level == 5u8 {
+        body.push(0x00u8)
+    }
+    for pair in filters {
+        test_push_str(mut body, pair.0)
+        body.push(pair.1)
+    }
+    test_packet(0x82u8, body)
+}
+
+priv fn test_subscribe(packet_id: u16, filters: Vec<(str, u8)>) -> Vec<u8> {
+    test_subscribe_level(4u8, packet_id, filters)
+}
+
+priv fn test_unsubscribe(packet_id: u16, filters: Vec<str>) -> Vec<u8> {
+    let body: Vec<u8> = []
+    test_push_u16(mut body, packet_id)
+    for flt in filters {
+        test_push_str(mut body, flt)
+    }
+    test_packet(0xA2u8, body)
+}
+
+priv fn test_concat(a: [u8], b: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for i in 0u64..a.len() { out.push(a[i]) }
+    for i in 0u64..b.len() { out.push(b[i]) }
+    out
+}
+
+test "connect subscribe publish qos0 ping and disconnect round-trip" {
+    let b = Broker.new()
+    let sub = b.attach()
+    let pub_conn = b.attach()
+    assert b.connection_count() == 2u64
+
+    b.feed(sub, test_connect("sub", true))
+    assert b.take_outbound(sub) == mqtt.encode_connack(4u8, false, 0u8)
+    assert b.is_online("sub")
+
+    b.feed(sub, test_subscribe(1u16, [("sensors/+/temp", 0u8)]))
+    assert b.take_outbound(sub) == mqtt.encode_suback(4u8, 1u16, [0u8])
+    assert b.client_subscriptions("sub").len() == 1u64
+
+    b.feed(pub_conn, test_connect("pub", true))
+    assert b.take_outbound(pub_conn) == mqtt.encode_connack(4u8, false, 0u8)
+
+    let publish = mqtt.encode_publish(4u8, "sensors/dev/temp", std.bytes.of_str("21"), 0u8, false, 0u16)
+    b.feed(pub_conn, publish)
+    assert b.take_outbound(pub_conn).is_empty()
+    assert b.take_outbound(sub) == publish
+
+    b.feed(sub, [0xC0u8, 0x00u8])
+    assert b.take_outbound(sub) == mqtt.encode_pingresp()
+
+    b.feed(sub, [0xE0u8, 0x00u8])
+    assert !b.is_attached(sub)
+    assert b.take_closed() == [sub]
+    assert !b.is_online("sub")
+    assert b.is_attached(pub_conn)
+}
+
+test "mqtt5 connect fragmented frames and qos clamping" {
+    let b = Broker.new()
+    let c = b.attach()
+    let connect = test_connect_level(5u8, "v5", true)
+    b.feed(c, connect[0u64..3u64])
+    assert b.take_outbound(c).is_empty()
+    b.feed(c, connect[3u64..connect.len()])
+    assert b.take_outbound(c) == mqtt.encode_connack(5u8, false, 0u8)
+
+    let sub = test_subscribe_level(5u8, 7u16, [("a/#", 2u8)])
+    b.feed(c, sub[0u64..4u64])
+    assert b.take_outbound(c).is_empty()
+    b.feed(c, sub[4u64..sub.len()])
+    assert b.take_outbound(c) == mqtt.encode_suback(5u8, 7u16, [1u8])
+}
+
+test "qos1 publish ack offline queue and persistent session reconnect" {
+    let b = Broker.new()
+    let sub = b.attach()
+    b.feed(sub, test_connect("persist", false))
+    assert b.take_outbound(sub) == mqtt.encode_connack(4u8, false, 0u8)
+    b.feed(sub, test_subscribe(1u16, [("jobs/#", 1u8)]))
+    assert b.take_outbound(sub) == mqtt.encode_suback(4u8, 1u16, [1u8])
+    b.feed(sub, [0xE0u8, 0x00u8])
+    assert !b.is_attached(sub)
+    assert b.session("persist") is .Some
+    assert b.client_subscriptions("persist").len() == 1u64
+
+    let pub_conn = b.attach()
+    b.feed(pub_conn, test_connect("pub", true))
+    let _ = b.take_outbound(pub_conn)
+    let q1 = mqtt.encode_publish(4u8, "jobs/a", std.bytes.of_str("work"), 1u8, false, 42u16)
+    b.feed(pub_conn, q1)
+    assert b.take_outbound(pub_conn) == mqtt.encode_puback(42u16)
+    let queued = b.session("persist") ?? assert false
+    assert queued.queued.len() == 1u64
+
+    let sub2 = b.attach()
+    b.feed(sub2, test_connect("persist", false))
+    let expected_q = mqtt.encode_publish(4u8, "jobs/a", std.bytes.of_str("work"), 1u8, false, 1u16)
+    let expected = test_concat(mqtt.encode_connack(4u8, true, 0u8), expected_q)
+    assert b.take_outbound(sub2) == expected
+    assert (b.session("persist") ?? assert false).queued.is_empty()
+}
+
+test "retained messages delivered on subscribe and cleared by empty retained publish" {
+    let b = Broker.new()
+    b.publish("devices/a/state", std.bytes.of_str("on"), 0u8, true)
+    assert b.retained_message("devices/a/state") is .Some
+
+    let s = b.attach()
+    b.feed(s, test_connect("reader", true))
+    let _ = b.take_outbound(s)
+    b.feed(s, test_subscribe(3u16, [("devices/+/state", 0u8)]))
+    let expected_ret = mqtt.encode_publish(4u8, "devices/a/state", std.bytes.of_str("on"), 0u8, true, 0u16)
+    assert b.take_outbound(s) == test_concat(mqtt.encode_suback(4u8, 3u16, [0u8]), expected_ret)
+
+    b.publish("devices/a/state", [], 0u8, true)
+    assert b.retained_message("devices/a/state") is .None
+
+    let s2 = b.attach()
+    b.feed(s2, test_connect("reader2", true))
+    let _ = b.take_outbound(s2)
+    b.feed(s2, test_subscribe(4u16, [("devices/+/state", 0u8)]))
+    assert b.take_outbound(s2) == mqtt.encode_suback(4u8, 4u16, [0u8])
+}
+
+test "unsubscribe updates subscriptions and stops delivery" {
+    let b = Broker.new()
+    let s = b.attach()
+    b.feed(s, test_connect("sub", false))
+    let _ = b.take_outbound(s)
+    b.feed(s, test_subscribe(1u16, [("a/+", 0u8), ("b/#", 1u8)]))
+    let _ = b.take_outbound(s)
+    assert b.subscriptions().lookup_str("sub") is .Some
+
+    b.feed(s, test_unsubscribe(2u16, ["a/+"]))
+    assert b.take_outbound(s) == mqtt.encode_unsuback(4u8, 2u16, 1u64)
+    assert b.client_subscriptions("sub").len() == 1u64
+    assert b.session("sub") is .Some
+
+    let remaining = b.client_subscriptions("sub")
+    assert remaining.len() == 1u64
+    assert remaining[0u64].filter == "b/#"
+    assert remaining[0u64].qos == 1u8
+    assert b.subscriptions().lookup_str("sub") == .Some(remaining)
+
+    let p = b.attach()
+    b.feed(p, test_connect("pub", true))
+    let _ = b.take_outbound(p)
+    b.feed(p, mqtt.encode_publish(4u8, "a/x", std.bytes.of_str("no"), 0u8, false, 0u16))
+    assert b.take_outbound(s).is_empty()
+    b.feed(p, mqtt.encode_publish(4u8, "b/x", std.bytes.of_str("yes"), 0u8, false, 0u16))
+    assert b.take_outbound(s) == mqtt.encode_publish(4u8, "b/x", std.bytes.of_str("yes"), 0u8, false, 0u16)
+}
+
+test "will published on unexpected disconnect but not clean disconnect or retained flag" {
+    let b = Broker.new()
+    let watcher = b.attach()
+    b.feed(watcher, test_connect("watch", true))
+    let _ = b.take_outbound(watcher)
+    b.feed(watcher, test_subscribe(1u16, [("will/#", 0u8)]))
+    let _ = b.take_outbound(watcher)
+
+    let w1 = b.attach()
+    b.feed(w1, test_connect_with_will("alice", true, "will/alice", "bye", 0u8, true))
+    let _ = b.take_outbound(w1)
+    b.detach(w1, .ConnectionLost)
+    let expected_will = mqtt.encode_publish(4u8, "will/alice", std.bytes.of_str("bye"), 0u8, false, 0u16)
+    assert b.take_outbound(watcher) == expected_will
+    assert b.retained_message("will/alice") is .Some
+
+    let w2 = b.attach()
+    b.feed(w2, test_connect_with_will("bob", true, "will/bob", "later", 0u8, false))
+    let _ = b.take_outbound(w2)
+    b.feed(w2, [0xE0u8, 0x00u8])
+    assert b.take_outbound(watcher).is_empty()
+    assert b.retained_message("will/bob") is .None
+}
+
+test "external publish events snapshots restore and duplicate client replacement" {
+    let b = Broker.new()
+    let s = b.attach()
+    b.feed(s, test_connect("persist", false))
+    let _ = b.take_outbound(s)
+    b.feed(s, test_subscribe(1u16, [("ext/#", 1u8)]))
+    let _ = b.take_outbound(s)
+    b.feed(s, [0xE0u8, 0x00u8])
+    let _ = b.take_closed()
+
+    b.publish("ext/ret", std.bytes.of_str("saved"), 0u8, true)
+    b.publish("ext/q", std.bytes.of_str("queued"), 1u8, false)
+    let events = b.drain_events()
+    assert events.len() > 0u64
+    let snap = b.snapshot()
+    assert snap.retained.lookup_str("ext/ret") is .Some
+
+    let b2 = Broker.new()
+    b2.restore(snap)
+    let s2 = b2.attach()
+    b2.feed(s2, test_connect("persist", false))
+    let expected_q = mqtt.encode_publish(4u8, "ext/q", std.bytes.of_str("queued"), 1u8, false, 1u16)
+    let expected = test_concat(mqtt.encode_connack(4u8, true, 0u8), expected_q)
+    assert b2.take_outbound(s2) == expected
+
+    let d1 = b2.attach()
+    b2.feed(d1, test_connect("dup", true))
+    let _ = b2.take_outbound(d1)
+    let d2 = b2.attach()
+    b2.feed(d2, test_connect("dup", true))
+    assert b2.take_closed() == [d1]
+    assert !b2.is_attached(d1)
+    assert b2.is_attached(d2)
+}
+
+test "events expose connected subscription sync and publish seams" {
+    let b = Broker.new()
+    let c = b.attach()
+    b.feed(c, test_connect("evt", true))
+    let ev = b.drain_events()
+    assert ev.len() == 2u64
+    match ev[0u64] {
+        .Connected { client_id, session_present, clean_session } => {
+            assert client_id == "evt"
+            assert !session_present
+            assert clean_session
+        },
+        _ => assert false,
+    }
+    match ev[1u64] {
+        .SubscriptionsChanged { client_id, subscriptions, online } => {
+            assert client_id == "evt"
+            assert online
+            assert subscriptions.is_empty()
+        },
+        _ => assert false,
+    }
+
+    b.feed(c, test_subscribe(1u16, [("evt/#", 1u8)]))
+    let sev = b.drain_events()
+    assert sev.len() == 1u64
+    match sev[0u64] {
+        .SubscriptionsChanged { client_id, subscriptions, online } => {
+            assert client_id == "evt"
+            assert online
+            assert subscriptions.len() == 1u64
+            assert subscriptions[0u64].filter == "evt/#"
+            assert subscriptions[0u64].qos == 1u8
+        },
+        _ => assert false,
+    }
+
+    b.publish("evt/x", std.bytes.of_str("v"), 0u8, false)
+    let pev = b.drain_events()
+    assert pev.len() == 1u64
+    match pev[0u64] {
+        .Published { topic, payload, qos, retain, origin, client_id } => {
+            assert topic == "evt/x"
+            assert payload == std.bytes.of_str("v")
+            assert qos == 0u8
+            assert !retain
+            assert origin == .External
+            assert client_id == .None
+        },
+        _ => assert false,
+    }
+
+    b.feed(c, [0xE0u8, 0x00u8])
+    let dev = b.drain_events()
+    assert dev.len() == 2u64
+    match dev[0u64] {
+        .SubscriptionsChanged { client_id, subscriptions, online } => {
+            assert client_id == "evt"
+            assert !online
+            assert subscriptions.is_empty()
+        },
+        _ => assert false,
+    }
+    match dev[1u64] {
+        .Disconnected { client_id, clean_session, reason, will_published } => {
+            assert client_id == "evt"
+            assert clean_session
+            assert reason == .ClientInitiated
+            assert !will_published
+        },
+        _ => assert false,
+    }
+}
