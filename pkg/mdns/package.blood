@@ -1,8 +1,8 @@
 /// Pure-Blood RFC 6762 / RFC 6763 mDNS-SD multicast advertiser and responder.
 Package {
     name: "mdns"
-    version: "0.1.0"
-    caps: []
+    version: "0.1.1"
+    caps: [.Net, .Scheduler]
     test_caps: [.Net, .Clock, .Scheduler]
     deps: [
         Dep {
