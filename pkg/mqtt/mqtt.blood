@@ -50,7 +50,9 @@ pub enum DecodeResult {
     Invalid(str),
 }
 
-priv fn mqtt_push_varint(mut out: Vec<u8>, value: u64) {
+priv fn mqtt_push_varint(mut out: Vec<u8>, value: u64)
+    requires value <= 268_435_455u64
+{
     let x = value
     loop {
         let byte: u8 = (x & 0x7Fu64).to_u8()
@@ -66,7 +68,9 @@ priv fn mqtt_push_varint(mut out: Vec<u8>, value: u64) {
 
 /// Decodes an MQTT variable-byte integer starting at `offset`.
 /// Returns `.Some((value, bytes_consumed))`, or `.None` if incomplete/malformed (sets `malformed` via sentinel length 0 vs >4).
-priv fn mqtt_read_varint(buf: [u8], offset: u64) -> Option<(u64, u64)> {
+priv fn mqtt_read_varint(buf: [u8], offset: u64) -> Option<(u64, u64)>
+    requires offset <= buf.len()
+{
     let mult: u64 = 1u64
     let val: u64 = 0u64
     let count: u64 = 0u64
@@ -87,7 +91,9 @@ priv fn mqtt_read_varint(buf: [u8], offset: u64) -> Option<(u64, u64)> {
     .Some((0u64, 0u64))
 }
 
-priv fn mqtt_read_u16(buf: [u8], offset: u64, end: u64) -> Option<u16> {
+priv fn mqtt_read_u16(buf: [u8], offset: u64, end: u64) -> Option<u16>
+    requires end <= buf.len()
+{
     if offset + 2u64 > end {
         return .None
     }
