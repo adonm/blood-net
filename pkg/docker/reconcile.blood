@@ -80,7 +80,7 @@ pub fn DockerClient.list_containers(
     c: DockerClient,
     all: bool = true,
     label_filters: Vec<str> = [],
-) -> Vec<DockerContainerSummary> needs { std.sys.Net } fails { DockerError } {
+) -> Vec<DockerContainerSummary> needs { std.sys.Net, std.sys.Unix } fails { DockerError } {
     let all_q = if all { "1" } else { "0" }
     let path = if label_filters.is_empty() {
         "/${c.api_version}/containers/json?all=$all_q"
@@ -100,7 +100,7 @@ pub fn DockerClient.list_containers(
 pub fn DockerClient.list_managed_containers(
     c: DockerClient,
     service_filter: Option<str> = .None,
-) -> Vec<DockerContainerSummary> needs { std.sys.Net } fails { DockerError } {
+) -> Vec<DockerContainerSummary> needs { std.sys.Net, std.sys.Unix } fails { DockerError } {
     let filters: Vec<str> = ["$MANAGED_LABEL=true"]
     if service_filter is .Some(svc) {
         if !svc.is_empty() {
@@ -116,7 +116,7 @@ pub fn DockerClient.reconcile_orphans(
     c: DockerClient,
     service_filter: Option<str> = .None,
     keep_instance: Option<str> = .None,
-) -> u64 needs { std.sys.Net } {
+) -> u64 needs { std.sys.Net, std.sys.Unix } {
     let list_res = try c.list_managed_containers(service_filter)
     let .Ok(containers) = list_res else { return 0u64 }
     let removed: u64 = 0u64
@@ -138,7 +138,7 @@ pub fn DockerClient.remove_by_label(
     c: DockerClient,
     label_key: str,
     label_val: str,
-) -> u64 needs { std.sys.Net } {
+) -> u64 needs { std.sys.Net, std.sys.Unix } {
     let list_res = try c.list_containers(true, ["$label_key=$label_val"])
     let .Ok(containers) = list_res else { return 0u64 }
     let removed: u64 = 0u64

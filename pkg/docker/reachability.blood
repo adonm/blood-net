@@ -42,7 +42,7 @@ pub fn classify_engine_from_daemon_json(version_json: str, info_json: str) -> Co
 }
 
 /// Queries the daemon for engine family and version.
-pub fn DockerClient.daemon_info(c: DockerClient) -> DockerDaemonInfo needs { std.sys.Net } {
+pub fn DockerClient.daemon_info(c: DockerClient) -> DockerDaemonInfo needs { std.sys.Net, std.sys.Unix } {
     let ver_str = match try c.request("GET", "/${c.api_version}/version", [], "") {
         .Ok(r) if r.status == 200u16 => std.text.from_utf8_lossy(r.body),
         _ => "",
@@ -99,7 +99,7 @@ pub fn resolve_host_reachability(
     client: DockerClient,
     override_alias: str = "",
     ca_host_path: str = "",
-) -> ContainerHostReachability needs { std.sys.Net } {
+) -> ContainerHostReachability needs { std.sys.Net, std.sys.Unix } {
     let info = client.daemon_info()
     build_host_reachability(info.engine, override_alias, ca_host_path)
 }
@@ -197,7 +197,7 @@ pub fn apply_reachability_to_spec(mut spec: DockerContainerSpec, reach: Containe
 }
 
 /// Attempts a single TCP connection to `host_ip:port`.
-pub fn probe_tcp_once(host_ip: str, port: u16) -> bool needs { std.sys.Net } {
+pub fn probe_tcp_once(host_ip: str, port: u16) -> bool needs { std.sys.Net, std.sys.Unix } {
     let addr_res = try parse_tcp_endpoint("tcp://$host_ip:$port")
     let .Ok(addr) = addr_res else { return false }
     let fd_res = try std.sys.Net.connect(addr, .Some(std.os.Timespec { sec: 1i64, nsec: 0i64 }))
@@ -216,7 +216,7 @@ pub fn wait_tcp_ready(
     port: u16,
     max_attempts: u64 = 120u64,
     sleep_ms: u64 = 100u64,
-) -> bool needs { std.sys.Net, std.sys.Clock } {
+) -> bool needs { std.sys.Net, std.sys.Clock, std.sys.Unix } {
     for _ in 0u64..max_attempts {
         if probe_tcp_once(host_ip, port) {
             return true
@@ -228,7 +228,7 @@ pub fn wait_tcp_ready(
 
 /// Allocates a currently-unused ephemeral TCP port on `127.0.0.1` by binding port 0 and closing it.
 /// Useful for protocols like Kafka/Redpanda where the container must know its advertised host port up front.
-pub fn allocate_ephemeral_host_port() -> Option<u16> needs { std.sys.Net } {
+pub fn allocate_ephemeral_host_port() -> Option<u16> needs { std.sys.Net, std.sys.Unix } {
     let addr = std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr { addr: 0x7F00_0001u32 }, port: 0u16 }
     let opts = std.sys.ListenOptions {
         reuse_addr: true,

@@ -490,7 +490,7 @@ pub fn DockerClient.request(
     path: str,
     body: [u8],
     content_type: str,
-) -> DockerHttpResponse needs { std.sys.Net } fails { DockerError } {
+) -> DockerHttpResponse needs { std.sys.Net, std.sys.Unix } fails { DockerError } {
     let is_tcp = c.endpoint.starts_with("tcp://") || c.endpoint.starts_with("http://")
     let host_hdr = if is_tcp { "localhost" } else { "docker" }
     let body_vec = std.bytes.Bytes.with_capacity(body.len())
@@ -510,16 +510,14 @@ pub fn DockerClient.request(
         return docker_exchange_fd(move fd, req_bytes)?
     }
     let sock_path = normalize_unix_socket_path(c.endpoint)?
-    let fd = provide { std.sys.Unix.Live } {
-        std.sys.Unix.connect(sock_path) catch {
-            e => fail DockerError.Io("docker unix connect $sock_path: $e"),
-        }
+    let fd = std.sys.Unix.connect(sock_path) catch {
+        e => fail DockerError.Io("docker unix connect $sock_path: $e"),
     }
     docker_exchange_fd(move fd, req_bytes)?
 }
 
 /// Probes Docker/Podman daemon liveness via `GET /_ping`.
-pub fn DockerClient.ping(c: DockerClient) -> bool needs { std.sys.Net } {
+pub fn DockerClient.ping(c: DockerClient) -> bool needs { std.sys.Net, std.sys.Unix } {
     let resp = c.request("GET", "/_ping", [], "") catch {
         DockerError.Io(_) => return false,
         DockerError.Http(_, _) => return false,
@@ -530,7 +528,7 @@ pub fn DockerClient.ping(c: DockerClient) -> bool needs { std.sys.Net } {
 }
 
 /// Probes an ordered list of candidate endpoints and returns the first responding Docker/Podman client.
-pub fn DockerClient.detect(candidates: Vec<str>) -> Option<DockerClient> needs { std.sys.Net } {
+pub fn DockerClient.detect(candidates: Vec<str>) -> Option<DockerClient> needs { std.sys.Net, std.sys.Unix } {
     for ep in candidates {
         let c = DockerClient.new(ep)
         if c.ping() {
@@ -541,7 +539,7 @@ pub fn DockerClient.detect(candidates: Vec<str>) -> Option<DockerClient> needs {
 }
 
 /// Checks whether a container image exists locally via `GET /{api_version}/images/{image}/json`.
-pub fn DockerClient.image_exists(c: DockerClient, image: str) -> bool needs { std.sys.Net } {
+pub fn DockerClient.image_exists(c: DockerClient, image: str) -> bool needs { std.sys.Net, std.sys.Unix } {
     let enc = url_encode_component(image)
     let path = "/${c.api_version}/images/$enc/json"
     let resp = c.request("GET", path, [], "") catch {
@@ -554,7 +552,7 @@ pub fn DockerClient.image_exists(c: DockerClient, image: str) -> bool needs { st
 }
 
 /// Pulls a container image via `POST /{api_version}/images/create?fromImage=...`.
-pub fn DockerClient.pull_image(c: DockerClient, image: str) needs { std.sys.Net } fails { DockerError } {
+pub fn DockerClient.pull_image(c: DockerClient, image: str) needs { std.sys.Net, std.sys.Unix } fails { DockerError } {
     let enc = url_encode_component(image)
     let path = "/${c.api_version}/images/create?fromImage=$enc"
     let resp = c.request("POST", path, [], "")?
@@ -566,7 +564,7 @@ pub fn DockerClient.pull_image(c: DockerClient, image: str) needs { std.sys.Net 
 
 /// Ensures `image` is present locally, pulling it on demand (and retrying with a qualified
 /// `docker.io/...` reference when rootless Podman rejects short names). Returns the resolved image ref.
-pub fn DockerClient.ensure_image(c: DockerClient, image: str) -> str needs { std.sys.Net } fails { DockerError } {
+pub fn DockerClient.ensure_image(c: DockerClient, image: str) -> str needs { std.sys.Net, std.sys.Unix } fails { DockerError } {
     if c.image_exists(image) {
         return image.clone()
     }
@@ -591,7 +589,7 @@ pub fn DockerClient.create_container(
     c: DockerClient,
     spec: DockerContainerSpec,
     name: str = "",
-) -> str needs { std.sys.Net } fails { DockerError } {
+) -> str needs { std.sys.Net, std.sys.Unix } fails { DockerError } {
     let path = if name.is_empty() {
         "/${c.api_version}/containers/create"
     } else {
@@ -610,7 +608,7 @@ pub fn DockerClient.create_container(
 pub fn DockerClient.start_container(
     c: DockerClient,
     container_id: str,
-) needs { std.sys.Net } fails { DockerError } {
+) needs { std.sys.Net, std.sys.Unix } fails { DockerError } {
     let path = "/${c.api_version}/containers/$container_id/start"
     let resp = c.request("POST", path, [], "")?
     if resp.status != 204u16 && resp.status != 304u16 && (resp.status < 200u16 || resp.status >= 300u16) {
@@ -623,7 +621,7 @@ pub fn DockerClient.start_container(
 pub fn DockerClient.inspect_container(
     c: DockerClient,
     container_id: str,
-) -> DockerInspectInfo needs { std.sys.Net } fails { DockerError } {
+) -> DockerInspectInfo needs { std.sys.Net, std.sys.Unix } fails { DockerError } {
     let path = "/${c.api_version}/containers/$container_id/json"
     let resp = c.request("GET", path, [], "")?
     if resp.status < 200u16 || resp.status >= 300u16 {
@@ -638,7 +636,7 @@ pub fn DockerClient.stop_container(
     c: DockerClient,
     container_id: str,
     timeout_secs: u64 = 5u64,
-) needs { std.sys.Net } fails { DockerError } {
+) needs { std.sys.Net, std.sys.Unix } fails { DockerError } {
     let path = "/${c.api_version}/containers/$container_id/stop?t=$timeout_secs"
     let resp = c.request("POST", path, [], "")?
     if resp.status != 204u16 && resp.status != 304u16 && resp.status != 404u16 && (resp.status < 200u16 || resp.status >= 300u16) {
@@ -652,7 +650,7 @@ pub fn DockerClient.restart_container(
     c: DockerClient,
     container_id: str,
     timeout_secs: u64 = 5u64,
-) needs { std.sys.Net } fails { DockerError } {
+) needs { std.sys.Net, std.sys.Unix } fails { DockerError } {
     let path = "/${c.api_version}/containers/$container_id/restart?t=$timeout_secs"
     let resp = c.request("POST", path, [], "")?
     if resp.status != 204u16 && (resp.status < 200u16 || resp.status >= 300u16) {
@@ -665,7 +663,7 @@ pub fn DockerClient.restart_container(
 pub fn DockerClient.wait_container(
     c: DockerClient,
     container_id: str,
-) -> DockerWaitResult needs { std.sys.Net } fails { DockerError } {
+) -> DockerWaitResult needs { std.sys.Net, std.sys.Unix } fails { DockerError } {
     let path = "/${c.api_version}/containers/$container_id/wait"
     let resp = c.request("POST", path, [], "")?
     if resp.status < 200u16 || resp.status >= 300u16 {
@@ -679,7 +677,7 @@ pub fn DockerClient.wait_container(
 pub fn DockerClient.container_logs(
     c: DockerClient,
     container_id: str,
-) -> (str, str) needs { std.sys.Net } fails { DockerError } {
+) -> (str, str) needs { std.sys.Net, std.sys.Unix } fails { DockerError } {
     c.container_logs_since(container_id, 0i64)?
 }
 
@@ -688,7 +686,7 @@ pub fn DockerClient.container_logs_since(
     c: DockerClient,
     container_id: str,
     since_unix_secs: i64,
-) -> (str, str) needs { std.sys.Net } fails { DockerError } {
+) -> (str, str) needs { std.sys.Net, std.sys.Unix } fails { DockerError } {
     let path = if since_unix_secs > 0i64 {
         "/${c.api_version}/containers/$container_id/logs?stdout=1&stderr=1&since=$since_unix_secs"
     } else {
@@ -707,7 +705,7 @@ pub fn DockerClient.remove_container(
     c: DockerClient,
     container_id: str,
     opts: DockerRemoveOptions = DockerRemoveOptions.force_all(),
-) needs { std.sys.Net } fails { DockerError } {
+) needs { std.sys.Net, std.sys.Unix } fails { DockerError } {
     let force_q = if opts.force { "1" } else { "0" }
     let vol_q = if opts.remove_volumes { "1" } else { "0" }
     let path = "/${c.api_version}/containers/$container_id?force=$force_q&v=$vol_q"
@@ -724,7 +722,7 @@ pub fn DockerClient.exec_run(
     container_id: str,
     cmd: Vec<str>,
     env: Vec<str> = [],
-) -> DockerExecResult needs { std.sys.Net } fails { DockerError } {
+) -> DockerExecResult needs { std.sys.Net, std.sys.Unix } fails { DockerError } {
     let w = std.json.Writer.new()
     w.begin_object()
     w.field_bool("AttachStdout", true)

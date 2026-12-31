@@ -96,7 +96,7 @@ priv fn mock_docker_serve_13(move lfd: std.os.Fd) -> bool needs { std.sys.Net } 
     handled == 13u64
 }
 
-priv fn run_docker_unix_lifecycle(sock_path: str) -> bool needs { std.sys.Net } fails { DockerError } {
+priv fn run_docker_unix_lifecycle(sock_path: str) -> bool needs { std.sys.Net, std.sys.Unix } fails { DockerError } {
     let .Some(client) = DockerClient.detect([sock_path.clone()]) else {
         return false
     }
@@ -218,7 +218,7 @@ test "Docker Engine HTTP/1.1 wire framing, port bindings, inspect parsing, chunk
     assert cands[0u64] == "/run/user/1000/podman/podman.sock"
     assert cands[1u64] == "/var/run/docker.sock"
 
-    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Test, std.sys.Net.Live } {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Test, std.sys.Net.Live, std.sys.Unix.Live } {
         std.sys.Env.Test.set("TMPDIR", "/memtmp")
         std.sys.Fs.make_dir_all("/memtmp")?
         let miss_tmp = std.r#test.TempDir.with_prefix("blood-docker-miss")?

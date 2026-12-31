@@ -24,7 +24,7 @@ pub service DockerEngine {
 }
 
 /// Live production layer delegating every `DockerEngine` operation to `DockerClient` over AF_UNIX/TCP.
-pub layer DockerEngine.Live: DockerEngine needs { std.sys.Net } {
+pub layer DockerEngine.Live: DockerEngine needs { std.sys.Net, std.sys.Unix } {
     fn ping(client: DockerClient) -> bool {
         client.ping()
     }
