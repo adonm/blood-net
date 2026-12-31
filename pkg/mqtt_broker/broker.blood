@@ -165,22 +165,28 @@ pub fn Broker.detach(mut b: Broker, conn_id: u64, reason: DisconnectReason) {
     disconnect_at(mut b, idx, publish_will, reason)
 }
 
+/// Options controlling a server-initiated client disconnect.
+@derive(Copy, Eq, Show)
+pub struct DisconnectOptions {
+    pub clean_session: bool = false,
+    pub prevent_will: bool = false,
+}
+
 /// Disconnects any live client with `client_id`, optionally removing its persistent session and
 /// suppressing its will. Returns whether a live connection was closed.
 pub fn Broker.disconnect_client(
     mut b: Broker,
     client_id: str,
-    clean_session: bool,
-    prevent_will: bool,
+    opts: DisconnectOptions = DisconnectOptions {},
 ) -> bool {
-    if clean_session {
+    if opts.clean_session {
         let _ = b.sessions.remove(client_id)
     }
     let .Some(idx) = find_conn_by_client_id(b, client_id) else { return false }
-    if clean_session {
+    if opts.clean_session {
         b.conns[idx].clean_session = true
     }
-    disconnect_at(mut b, idx, !prevent_will, .ServerInitiated)
+    disconnect_at(mut b, idx, !opts.prevent_will, .ServerInitiated)
     true
 }
 

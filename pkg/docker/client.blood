@@ -190,7 +190,7 @@ pub fn decode_chunked_body(raw: [u8]) -> Vec<u8> fails { DockerError } {
 /// Parses a raw HTTP/1.1 response from the Docker/Podman Engine API (supports `Content-Length`,
 /// `Transfer-Encoding: chunked`, and `101 UPGRADED` raw stream responses).
 pub fn parse_http_response(raw: [u8]) -> DockerHttpResponse fails { DockerError } {
-    match http1_parse_response_eof(raw, true, true) {
+    match http1_parse_response_with(raw, Http1ParseOptions { eof: true, preserve_upgraded_body: true }) {
         .Complete { response, .. } => DockerHttpResponse {
             status: response.status,
             headers: response.headers,

@@ -312,10 +312,11 @@ test "foundation spec reconcile and reachability" {
     assert rewrite_endpoint_for_container("http://localhost:4566", pod_reach.host_alias) == "http://host.containers.internal:4566"
     assert rewrite_endpoint_for_container("https://127.0.0.1:4566/iceberg/v1", "host.docker.internal") == "https://host.docker.internal:4566/iceberg/v1"
     assert rewrite_endpoint_for_container("https://custom.example.com:4566", pod_reach.host_alias) == "https://custom.example.com:4566"
-    let aws_env = build_container_aws_env(pod_reach, "https://localhost:4566", "us-west-2")
-    assert aws_env.contains("AWS_ENDPOINT_URL=https://host.containers.internal:4566")
-    assert aws_env.contains("AWS_CA_BUNDLE=/etc/blood/ca.pem")
-    assert aws_env.contains("NODE_EXTRA_CA_CERTS=/etc/blood/ca.pem")
+    let custom_reach = build_host_reachability(.Podman, "", "/tmp/custom-ca.pem", "/etc/custom/ca.pem")
+    assert custom_reach.ca_container_path == "/etc/custom/ca.pem"
+    let ca_env = container_ca_env(pod_reach.ca_container_path)
+    assert ca_env.contains("SSL_CERT_FILE=/etc/blood/ca.pem")
+    assert ca_env.contains("NODE_EXTRA_CA_CERTS=/etc/blood/ca.pem")
 
     // 4. Docker Hub image qualification for rootless Podman
     assert qualify_dockerhub_image("postgres:17") == "docker.io/library/postgres:17"

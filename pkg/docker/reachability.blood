@@ -64,11 +64,16 @@ pub fn DockerClient.daemon_info(c: DockerClient) -> DockerDaemonInfo needs { std
     DockerDaemonInfo { engine, server_version, os_type }
 }
 
+/// Default container mount path for an injected host CA bundle.
+pub const DEFAULT_CA_CONTAINER_PATH: str = "/etc/blood/ca.pem"
+
 /// Computes container-to-host reachability settings (host alias + `ExtraHosts`) for Docker or Podman.
+/// When `ca_host_path` is non-empty, mounts it at `ca_container_path` (defaulting to `DEFAULT_CA_CONTAINER_PATH`).
 pub fn build_host_reachability(
     engine: ContainerEngineKind,
     override_alias: str = "",
     ca_host_path: str = "",
+    ca_container_path: str = "",
 ) -> ContainerHostReachability {
     let alias = if !override_alias.trim().is_empty() {
         override_alias.trim()
@@ -85,12 +90,19 @@ pub fn build_host_reachability(
         .Docker => ["host.docker.internal:host-gateway", "host.containers.internal:host-gateway"],
         .Unknown => ["host.docker.internal:host-gateway", "host.containers.internal:host-gateway"],
     }
+    let container_ca = if ca_host_path.is_empty() {
+        ""
+    } else if !ca_container_path.trim().is_empty() {
+        ca_container_path.trim()
+    } else {
+        DEFAULT_CA_CONTAINER_PATH
+    }
     ContainerHostReachability {
         engine,
         host_alias: alias,
         extra_hosts,
         ca_host_path: ca_host_path.clone(),
-        ca_container_path: if ca_host_path.is_empty() { "" } else { "/etc/blood/ca.pem" },
+        ca_container_path: container_ca,
     }
 }
 
@@ -99,9 +111,10 @@ pub fn resolve_host_reachability(
     client: DockerClient,
     override_alias: str = "",
     ca_host_path: str = "",
+    ca_container_path: str = "",
 ) -> ContainerHostReachability needs { std.sys.Net, std.sys.Unix } {
     let info = client.daemon_info()
-    build_host_reachability(info.engine, override_alias, ca_host_path)
+    build_host_reachability(info.engine, override_alias, ca_host_path, ca_container_path)
 }
 
 /// Rewrites a loopback endpoint URL (`http://localhost:4566`, `https://127.0.0.1:4566`, `http://0.0.0.0:4566`)
@@ -151,36 +164,6 @@ pub fn container_ca_env(ca_container_path: str) -> Vec<str> {
     ]
 }
 
-/// Returns standard AWS SDK environment variables targeting a local AWS emulator from inside a container.
-pub fn build_container_aws_env(
-    reach: ContainerHostReachability,
-    base_url: str,
-    aws_region: str,
-    access_key: str = "test",
-    secret_key: str = "test",
-    session_token: str = "",
-) -> Vec<str> {
-    let container_endpoint = rewrite_endpoint_for_container(base_url, reach.host_alias)
-    let env: Vec<str> = [
-        "AWS_ENDPOINT_URL=$container_endpoint",
-        "AWS_ENDPOINT_URL_S3=$container_endpoint",
-        "AWS_DEFAULT_REGION=$aws_region",
-        "AWS_REGION=$aws_region",
-        "AWS_ACCESS_KEY_ID=$access_key",
-        "AWS_SECRET_ACCESS_KEY=$secret_key",
-        "AWS_EC2_METADATA_DISABLED=true",
-    ]
-    if !session_token.is_empty() {
-        env.push("AWS_SESSION_TOKEN=$session_token")
-    }
-    if !reach.ca_container_path.is_empty() {
-        for kv in container_ca_env(reach.ca_container_path) {
-            env.push(kv.clone())
-        }
-    }
-    env
-}
-
 /// Appends container-to-host `ExtraHosts` and optional read-only CA bundle mount onto `spec`.
 pub fn apply_reachability_to_spec(mut spec: DockerContainerSpec, reach: ContainerHostReachability) {
     for eh in reach.extra_hosts {
@@ -197,7 +180,7 @@ pub fn apply_reachability_to_spec(mut spec: DockerContainerSpec, reach: Containe
 }
 
 /// Attempts a single TCP connection to `host_ip:port`.
-pub fn probe_tcp_once(host_ip: str, port: u16) -> bool needs { std.sys.Net, std.sys.Unix } {
+pub fn probe_tcp_once(host_ip: str, port: u16) -> bool needs { std.sys.Net } {
     let addr_res = try parse_tcp_endpoint("tcp://$host_ip:$port")
     let .Ok(addr) = addr_res else { return false }
     let fd_res = try std.sys.Net.connect(addr, .Some(std.os.Timespec { sec: 1i64, nsec: 0i64 }))
@@ -216,7 +199,7 @@ pub fn wait_tcp_ready(
     port: u16,
     max_attempts: u64 = 120u64,
     sleep_ms: u64 = 100u64,
-) -> bool needs { std.sys.Net, std.sys.Clock, std.sys.Unix } {
+) -> bool needs { std.sys.Net, std.sys.Clock } {
     for _ in 0u64..max_attempts {
         if probe_tcp_once(host_ip, port) {
             return true
@@ -228,7 +211,7 @@ pub fn wait_tcp_ready(
 
 /// Allocates a currently-unused ephemeral TCP port on `127.0.0.1` by binding port 0 and closing it.
 /// Useful for protocols like Kafka/Redpanda where the container must know its advertised host port up front.
-pub fn allocate_ephemeral_host_port() -> Option<u16> needs { std.sys.Net, std.sys.Unix } {
+pub fn allocate_ephemeral_host_port() -> Option<u16> needs { std.sys.Net } {
     let addr = std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr { addr: 0x7F00_0001u32 }, port: 0u16 }
     let opts = std.sys.ListenOptions {
         reuse_addr: true,

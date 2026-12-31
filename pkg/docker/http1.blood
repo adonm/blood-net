@@ -264,14 +264,22 @@ priv fn http1_parse_response_headers(
     .Ok(head)
 }
 
+/// Options controlling HTTP/1.1 response framing and upgrade handling.
+@derive(Copy, Eq, Show)
+pub struct Http1ParseOptions {
+    pub eof: bool = false,
+    pub preserve_upgraded_body: bool = false,
+}
+
 /// Parses an HTTP/1.1 response from `buf`, supporting `Content-Length`, `Transfer-Encoding: chunked`,
-/// and close-delimited bodies when `eof` is true. When `preserve_upgraded_body` is true (used by
-/// Docker Engine `101 UPGRADED` raw hijack streams), trailing bytes after a `101` header are returned.
-pub fn http1_parse_response_eof(
+/// close-delimited bodies when `opts.eof` is true, and `101 UPGRADED` trailing bytes when
+/// `opts.preserve_upgraded_body` is true.
+pub fn http1_parse_response_with(
     buf: [u8],
-    eof: bool,
-    preserve_upgraded_body: bool = false,
+    opts: Http1ParseOptions = Http1ParseOptions {},
 ) -> Http1ParseState {
+    let eof = opts.eof
+    let preserve_upgraded_body = opts.preserve_upgraded_body
     let .Some(hdr_end) = http1_find_header_end(buf) else {
         return .Incomplete
     }
@@ -390,9 +398,14 @@ pub fn http1_parse_response_eof(
     .Incomplete
 }
 
+/// Parses an HTTP/1.1 response from `buf`, optionally treating `eof` as the end of a close-delimited body.
+pub fn http1_parse_response_eof(buf: [u8], eof: bool) -> Http1ParseState {
+    http1_parse_response_with(buf, Http1ParseOptions { eof, preserve_upgraded_body: false })
+}
+
 /// Parses a complete HTTP/1.1 response frame from an in-progress keep-alive buffer.
 pub fn http1_parse_response(buf: [u8]) -> Http1ParseState {
-    http1_parse_response_eof(buf, false)
+    http1_parse_response_with(buf, Http1ParseOptions {})
 }
 
 /// Encodes a wire-level HTTP/1.1 request with custom headers, supplying default `Host`,

@@ -1,7 +1,7 @@
 /// Pure-Blood Docker and Podman Engine HTTP/1.1 client over AF_UNIX and TCP, with an injectable DockerEngine service layer.
 Package {
     name: "docker"
-    version: "0.2.0"
+    version: "0.3.0"
     caps: [.Net, .Clock]
     test_caps: [.Net, .Fs, .Clock, .Env, .Scheduler]
     test_deps: [Dep { name: "verify", source: .Blood }]
