@@ -1,0 +1,262 @@
+/// Unit tests for `mdns` packet encoding, query matching, IPv4 selection, and advertiser lifecycle.
+namespace mdns
+
+priv fn sample_config() -> MdnsConfig {
+    MdnsConfig {
+        host_fqdn: "instrument.local.",
+        ipv4: std.sys.Ipv4Addr { addr: 0xc0a8_012au32 }, // 192.168.1.42
+        services: [
+            MdnsService {
+                service_type: "_device._tcp.local.",
+                instance_name: "Kitchen._device._tcp.local.",
+                port: 8766u16,
+                txt: ["proto=2", "http=8765"],
+            }
+        ],
+        ttl: 120u32,
+    }
+}
+
+priv fn build_query_pkt(name: str, qtype: dns_wire.RRType, qclass: u16 = dns_wire.DNS_CLASS_IN) -> Vec<u8> {
+    let msg = dns_wire.DnsMessage {
+        header: dns_wire.DnsHeader.query(0u16, false),
+        questions: [
+            dns_wire.DnsQuestion {
+                name: name.clone(),
+                qtype: qtype,
+                qclass: qclass,
+            }
+        ],
+        answers: [],
+        authorities: [],
+        additionals: [],
+    }
+    (try dns_wire.encode_message(msg)).ok() ?? []
+}
+
+test "pick_lan_ipv4 prefers RFC1918 and skips loopback, link-local, CGNAT, and multicast" {
+    let unspecified = std.sys.Ipv4Addr { addr: 0x0000_0000u32 }  // 0.0.0.0
+    let loopback = std.sys.Ipv4Addr { addr: 0x7f00_0001u32 }     // 127.0.0.1
+    let link_local = std.sys.Ipv4Addr { addr: 0xa9fe_0102u32 }   // 169.254.1.2
+    let cgnat_lo = std.sys.Ipv4Addr { addr: 0x6440_0001u32 }     // 100.64.0.1
+    let cgnat_mid = std.sys.Ipv4Addr { addr: 0x6464_6464u32 }    // 100.100.100.100
+    let cgnat_hi = std.sys.Ipv4Addr { addr: 0x647f_fffeu32 }     // 100.127.255.254
+    let multicast = std.sys.Ipv4Addr { addr: 0xe000_00fbu32 }    // 224.0.0.251
+    let public_100 = std.sys.Ipv4Addr { addr: 0x6480_0001u32 }   // 100.128.0.1 (outside CGNAT)
+    let public_ip = std.sys.Ipv4Addr { addr: 0x0808_0808u32 }    // 8.8.8.8
+    let lan_192 = std.sys.Ipv4Addr { addr: 0xc0a8_0864u32 }      // 192.168.8.100
+    let lan_172 = std.sys.Ipv4Addr { addr: 0xac10_0005u32 }      // 172.16.0.5
+    let lan_10 = std.sys.Ipv4Addr { addr: 0x0a00_0009u32 }       // 10.0.0.9
+
+    assert pick_lan_ipv4([]) is .None
+    assert pick_lan_ipv4([unspecified, loopback, link_local, cgnat_lo, cgnat_mid, cgnat_hi, multicast]) is .None
+    assert pick_lan_ipv4([loopback, link_local, cgnat_mid, public_ip, lan_192]) == .Some(lan_192)
+    assert pick_lan_ipv4([cgnat_hi, public_ip, lan_172]) == .Some(lan_172)
+    assert pick_lan_ipv4([loopback, lan_10, lan_192]) == .Some(lan_10)
+    assert pick_lan_ipv4([loopback, cgnat_lo, public_ip]) == .Some(public_ip)
+    assert pick_lan_ipv4([cgnat_hi, public_100]) == .Some(public_100)
+}
+
+test "MdnsService.instance_fqdn handles short instance names and full FQDNs" {
+    let full = MdnsService {
+        service_type: "_http._tcp.local.",
+        instance_name: "Demo._http._tcp.local.",
+        port: 8080u16,
+    }
+    assert full.instance_fqdn() == "Demo._http._tcp.local"
+
+    let short_name = MdnsService {
+        service_type: "_http._tcp.local.",
+        instance_name: "Demo",
+        port: 8080u16,
+    }
+    assert short_name.instance_fqdn() == "Demo._http._tcp.local"
+}
+
+test "build_announce_packet decodes cleanly via dns_wire with PTR, SRV, TXT, and A records" {
+    let cfg = sample_config()
+    let pkt = build_announce_packet(cfg)
+    assert !pkt.is_empty()
+
+    let .Ok(msg) = (try dns_wire.decode_message(pkt.view_of())) else {
+        assert false
+        return
+    }
+    assert msg.header.id == 0u16
+    assert msg.header.qr
+    assert msg.header.aa
+    assert !msg.header.rd
+    assert msg.questions.is_empty()
+    assert msg.answers.len() == 4u64
+
+    // 1. PTR record (shared, no cache-flush bit)
+    let r0 = msg.answers[0]
+    assert r0.name == "_device._tcp.local"
+    assert r0.rrtype == .PTR
+    assert r0.rclass == dns_wire.DNS_CLASS_IN
+    assert r0.ttl == 120u32
+    assert r0.rdata is .PTR("Kitchen._device._tcp.local")
+
+    // 2. SRV record (cache-flush set)
+    let r1 = msg.answers[1]
+    assert r1.name == "Kitchen._device._tcp.local"
+    assert r1.rrtype == .SRV
+    assert r1.rclass == CACHE_FLUSH_CLASS_IN
+    assert r1.ttl == 120u32
+    match r1.rdata {
+        .SRV { priority, weight, port, target } => {
+            assert priority == 0u16
+            assert weight == 0u16
+            assert port == 8766u16
+            assert target == "instrument.local"
+        },
+        _ => assert false,
+    }
+
+    // 3. TXT record
+    let r2 = msg.answers[2]
+    assert r2.name == "Kitchen._device._tcp.local"
+    assert r2.rrtype == .TXT
+    assert r2.rclass == CACHE_FLUSH_CLASS_IN
+    assert r2.ttl == 120u32
+    match r2.rdata {
+        .TXT(chunks) => {
+            assert chunks.len() == 2u64
+            assert chunks[0] == "proto=2"
+            assert chunks[1] == "http=8765"
+        },
+        _ => assert false,
+    }
+
+    // 4. A record
+    let r3 = msg.answers[3]
+    assert r3.name == "instrument.local"
+    assert r3.rrtype == .A
+    assert r3.rclass == CACHE_FLUSH_CLASS_IN
+    assert r3.ttl == 120u32
+    match r3.rdata {
+        .A(octets) => {
+            assert octets[0] == 192u8
+            assert octets[1] == 168u8
+            assert octets[2] == 1u8
+            assert octets[3] == 42u8
+        },
+        _ => assert false,
+    }
+}
+
+test "build_announce_packet supports TTL=0 goodbye override and empty TXT RFC 6763 byte" {
+    let cfg = MdnsConfig {
+        host_fqdn: "box.local",
+        ipv4: std.sys.Ipv4Addr { addr: 0x0a00_0007u32 },
+        services: [
+            MdnsService {
+                service_type: "_http._tcp.local",
+                instance_name: "Box",
+                port: 80u16,
+            }
+        ],
+        ttl: 4500u32,
+    }
+    let bye = build_announce_packet(cfg, .Some(0u32))
+    let .Ok(msg) = (try dns_wire.decode_message(bye.view_of())) else {
+        assert false
+        return
+    }
+    assert msg.answers.len() == 4u64
+    for rec in msg.answers {
+        assert rec.ttl == 0u32
+    }
+    match msg.answers[2].rdata {
+        .TXT(chunks) => {
+            assert chunks.len() == 1u64
+            assert chunks[0] == ""
+        },
+        _ => assert false,
+    }
+}
+
+test "build_announce_packet supports multiple services on one host" {
+    let cfg = MdnsConfig {
+        host_fqdn: "hub.local.",
+        ipv4: std.sys.Ipv4Addr { addr: 0xc0a8_0002u32 },
+        services: [
+            MdnsService {
+                service_type: "_http._tcp.local.",
+                instance_name: "Hub",
+                port: 8080u16,
+                txt: ["path=/"],
+            },
+            MdnsService {
+                service_type: "_mqtt._tcp.local.",
+                instance_name: "Hub",
+                port: 1883u16,
+                txt: ["v=5"],
+            },
+        ],
+    }
+    let pkt = build_announce_packet(cfg)
+    let .Ok(msg) = (try dns_wire.decode_message(pkt.view_of())) else {
+        assert false
+        return
+    }
+    // 2 * (PTR + SRV + TXT) + 1 A = 7 records
+    assert msg.answers.len() == 7u64
+    assert msg.answers[0].name == "_http._tcp.local"
+    assert msg.answers[3].name == "_mqtt._tcp.local"
+    assert msg.answers[6].rrtype == .A
+}
+
+test "is_matching_query matches PTR, SRV, TXT, A, and ANY queries and rejects unrelated or response packets" {
+    let svcs: [str; 2] = ["_device._tcp.local.", "_http._tcp.local."]
+    let host = "instrument.local."
+
+    // Matching service PTR and ANY (including mixed case and QU unicast-response bit)
+    assert is_matching_query(build_query_pkt("_device._tcp.local.", .PTR).view_of(), svcs, host)
+    assert is_matching_query(build_query_pkt("_DEVICE._TCP.LOCAL", .PTR, 0x8001u16).view_of(), svcs, host)
+    assert is_matching_query(build_query_pkt("_http._tcp.local", .ANY).view_of(), svcs, host)
+
+    // Matching instance SRV, TXT, and ANY
+    assert is_matching_query(build_query_pkt("Kitchen._device._tcp.local.", .SRV).view_of(), svcs, host)
+    assert is_matching_query(build_query_pkt("Kitchen._device._tcp.local", .TXT).view_of(), svcs, host)
+    assert is_matching_query(build_query_pkt("Web._http._tcp.local", .ANY).view_of(), svcs, host)
+
+    // Matching host A and ANY
+    assert is_matching_query(build_query_pkt("instrument.local.", .A).view_of(), svcs, host)
+    assert is_matching_query(build_query_pkt("INSTRUMENT.LOCAL", .ANY).view_of(), svcs, host)
+
+    // Reject unrelated services, hosts, wrong RR types, responses, and malformed packets
+    assert !is_matching_query(build_query_pkt("_printer._tcp.local.", .PTR).view_of(), svcs, host)
+    assert !is_matching_query(build_query_pkt("Other._printer._tcp.local.", .SRV).view_of(), svcs, host)
+    assert !is_matching_query(build_query_pkt("other.local.", .A).view_of(), svcs, host)
+    assert !is_matching_query(build_query_pkt("instrument.local.", .AAAA).view_of(), svcs, host)
+    assert !is_matching_query(build_query_pkt("_device._tcp.local.", .A).view_of(), svcs, host)
+    assert !is_matching_query(build_query_pkt("_device._tcp.local.", .PTR, dns_wire.DNS_CLASS_CH).view_of(), svcs, host)
+
+    // Reject own announce response (QR=1) and truncated/garbage packets
+    let announce = build_announce_packet(sample_config())
+    assert !is_matching_query(announce.view_of(), svcs, host)
+    assert !is_matching_query([], svcs, host)
+    assert !is_matching_query([0u8, 1u8, 2u8], svcs, host)
+}
+
+test "run_advertiser exits promptly when cancelled" {
+    provide { std.sys.Net.Live, std.sys.Clock.Live, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let cancel = std.tasks.CancelSource.new()
+        defer std.tasks.CancelSource.close(move cancel)
+        let cfg = sample_config()
+        let t0 = std.sys.Clock.now()
+        scope {
+            let task = fork {
+                let c = cancel.share()
+                defer std.tasks.CancelSource.close(move c)
+                run_advertiser(cfg, c)
+            }
+            cancel.cancel()
+            task.join_ok()
+        }
+        assert cancel.is_cancelled()
+        let elapsed_ns = std.sys.Clock.now() - t0
+        assert elapsed_ns < 5_000_000_000u64
+    }
+}

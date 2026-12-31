@@ -1,0 +1,417 @@
+/// Pure-Blood RFC 6762 / RFC 6763 mDNS-SD multicast advertiser and responder.
+///
+/// Builds DNS-SD announcement and goodbye packets on top of `dns_wire` and provides an optional
+/// multicast responder loop over caller-provided `std.sys.Net` and `std.tasks.Tasks` services.
+namespace mdns
+
+/// IPv4 mDNS multicast group (`224.0.0.251`, RFC 6762 §5.1).
+pub const MDNS_MULTICAST_V4: u32 = 0xe000_00fbu32
+
+/// Standard mDNS UDP port (`5353`, RFC 6762 §5.1).
+pub const MDNS_PORT: u16 = 5353u16
+
+/// Default mDNS resource record TTL in seconds (RFC 6762 §10).
+pub const DEFAULT_TTL: u32 = 120u32
+
+/// Default unsolicited re-announcement interval in milliseconds (30 seconds).
+pub const DEFAULT_ANNOUNCE_INTERVAL_MS: u64 = 30_000u64
+
+/// Class IN with RFC 6762 §10.2 cache-flush bit (`0x8000 | 0x0001`).
+pub const CACHE_FLUSH_CLASS_IN: u16 = 0x8001u16
+
+priv const MDNS_POLL_SLICE_NS: u64 = 250_000_000u64
+priv const MDNS_POLL_SLICE_MS: u64 = 250u64
+priv const MDNS_RX_BUF_CAP: u64 = 1500u64
+
+/// A single DNS-SD service advertised over mDNS (RFC 6763).
+///
+/// `service_type` is the service type FQDN (e.g. `"_http._tcp.local."`).
+/// `instance_name` may be either the short instance label (e.g. `"My Device"`) or the full
+/// instance FQDN (e.g. `"My Device._http._tcp.local."`); [[MdnsService.instance_fqdn]] normalizes
+/// both forms cleanly.
+@derive(std.Eq, std.Show)
+pub struct MdnsService {
+    pub service_type: str,
+    pub instance_name: str,
+    pub port: u16,
+    pub txt: Vec<str> = [],
+}
+
+/// Configuration for advertising a host and its DNS-SD services over IPv4 mDNS.
+///
+/// Pass `ipv4: std.sys.Ipv4Addr.UNSPECIFIED` to [[run_advertiser]] to resolve the host's active
+/// LAN IPv4 address dynamically via `std.sys.Net.local_addrs` and [[pick_lan_ipv4]].
+@derive(std.Eq, std.Show)
+pub struct MdnsConfig {
+    pub host_fqdn: str,
+    pub ipv4: std.sys.Ipv4Addr,
+    pub services: Vec<MdnsService>,
+    pub ttl: u32 = DEFAULT_TTL,
+}
+
+priv fn strip_trailing_dot(name: str) -> str {
+    let trimmed = name.trim()
+    let end = trimmed.len()
+    while end > 0u64 && trimmed.byte(end - 1u64) == '.' {
+        end -= 1u64
+    }
+    trimmed[0u64..end].clone()
+}
+
+priv fn normalize_fqdn(name: str) -> str {
+    std.text.ascii_lower_str(strip_trailing_dot(name))
+}
+
+priv fn clamp_txt_entry(entry: str) -> str {
+    if entry.len() <= dns_wire.MAX_TXT_CHUNK_LEN {
+        return entry.clone()
+    }
+    let cut = entry.floor_char_boundary(dns_wire.MAX_TXT_CHUNK_LEN)
+    entry[0u64..cut].clone()
+}
+
+priv fn ipv4_to_octets(ip: std.sys.Ipv4Addr) -> [u8; 4] {
+    [
+        ((ip.addr >> 24u32) & 0xffu32).to_u8(),
+        ((ip.addr >> 16u32) & 0xffu32).to_u8(),
+        ((ip.addr >> 8u32) & 0xffu32).to_u8(),
+        (ip.addr & 0xffu32).to_u8(),
+    ]
+}
+
+/// Returns the normalized instance FQDN without a trailing dot
+/// (e.g. `"Lark._lark._tcp.local"`).
+pub fn MdnsService.instance_fqdn(svc: MdnsService) -> str {
+    let svc_type = strip_trailing_dot(svc.service_type)
+    let inst = strip_trailing_dot(svc.instance_name)
+    if inst.is_empty() {
+        return svc_type
+    }
+    if svc_type.is_empty() {
+        return inst
+    }
+    let lower_inst = std.text.ascii_lower_str(inst)
+    let suffix = ".${std.text.ascii_lower_str(svc_type)}"
+    if lower_inst.ends_with(suffix) || lower_inst == std.text.ascii_lower_str(svc_type) {
+        inst
+    } else {
+        "${inst}.${svc_type}"
+    }
+}
+
+/// Selects the best usable LAN IPv4 address from `addrs`.
+///
+/// Skips unspecified (`0.0.0.0/8`), loopback (`127.0.0.0/8`), link-local (`169.254.0.0/16`),
+/// RFC 6598 CGNAT (`100.64.0.0/10`), and multicast/reserved (`224.0.0.0/3`) addresses.
+/// Prefers RFC 1918 private LAN addresses (`10/8`, `172.16/12`, `192.168/16`) before falling back
+/// to the first other routable IPv4 address.
+pub fn pick_lan_ipv4(addrs: [std.sys.Ipv4Addr]) -> Option<std.sys.Ipv4Addr> {
+    let fallback: Option<std.sys.Ipv4Addr> = .None
+    for ip in addrs {
+        let a = (ip.addr >> 24u32) & 0xffu32
+        let b = (ip.addr >> 16u32) & 0xffu32
+        if a == 0u32 || a == 127u32 || a >= 224u32 { continue }
+        if a == 169u32 && b == 254u32 { continue }
+        if a == 100u32 && b >= 64u32 && b <= 127u32 { continue }
+        let is_rfc1918 = a == 10u32
+            || (a == 172u32 && b >= 16u32 && b <= 31u32)
+            || (a == 192u32 && b == 168u32)
+        if is_rfc1918 {
+            return .Some(ip)
+        }
+        if fallback.is_none() {
+            fallback = .Some(ip)
+        }
+    }
+    fallback
+}
+
+/// Encodes an RFC 6762 / RFC 6763 unsolicited mDNS response packet (`QR=1, AA=1`) advertising
+/// all configured services (`PTR`, `SRV`, `TXT`) and the host's IPv4 `A` record using `dns_wire`.
+///
+/// Pass `ttl_override: .Some(0u32)` to generate a goodbye packet.
+pub fn build_announce_packet(cfg: MdnsConfig, ttl_override: Option<u32> = .None) -> Vec<u8> {
+    let ttl = ttl_override ?? cfg.ttl
+    let host = strip_trailing_dot(cfg.host_fqdn)
+    let answers: Vec<dns_wire.DnsRecord> = []
+
+    for svc in cfg.services {
+        let svc_type = strip_trailing_dot(svc.service_type)
+        let inst_fqdn = svc.instance_fqdn()
+        if svc_type.is_empty() || inst_fqdn.is_empty() { continue }
+
+        // 1. Shared PTR: service_type -> instance_fqdn (class IN, no cache-flush bit).
+        answers.push(dns_wire.DnsRecord {
+            name: svc_type,
+            rrtype: .PTR,
+            rclass: dns_wire.DNS_CLASS_IN,
+            ttl: ttl,
+            rdata: .PTR(inst_fqdn.clone()),
+        })
+
+        // 2. Unique SRV: instance_fqdn -> host:port (class IN | cache-flush).
+        if !host.is_empty() {
+            answers.push(dns_wire.DnsRecord {
+                name: inst_fqdn.clone(),
+                rrtype: .SRV,
+                rclass: CACHE_FLUSH_CLASS_IN,
+                ttl: ttl,
+                rdata: .SRV {
+                    priority: 0u16,
+                    weight: 0u16,
+                    port: svc.port,
+                    target: host.clone(),
+                },
+            })
+        }
+
+        // 3. Unique TXT: instance_fqdn -> key=value entries (RFC 6763 §6.1 single empty string if empty).
+        let txt_chunks: Vec<str> = []
+        if svc.txt.is_empty() {
+            txt_chunks.push("")
+        } else {
+            for entry in svc.txt {
+                txt_chunks.push(clamp_txt_entry(entry))
+            }
+        }
+        answers.push(dns_wire.DnsRecord {
+            name: inst_fqdn,
+            rrtype: .TXT,
+            rclass: CACHE_FLUSH_CLASS_IN,
+            ttl: ttl,
+            rdata: .TXT(move txt_chunks),
+        })
+    }
+
+    // 4. Unique A: host_fqdn -> IPv4 (class IN | cache-flush).
+    if !host.is_empty() {
+        answers.push(dns_wire.DnsRecord {
+            name: host,
+            rrtype: .A,
+            rclass: CACHE_FLUSH_CLASS_IN,
+            ttl: ttl,
+            rdata: .A(ipv4_to_octets(cfg.ipv4)),
+        })
+    }
+
+    if answers.is_empty() {
+        return []
+    }
+
+    let msg = dns_wire.DnsMessage {
+        header: dns_wire.DnsHeader {
+            id: 0u16,
+            qr: true,
+            opcode: .Query,
+            aa: true,
+            tc: false,
+            rd: false,
+            ra: false,
+            z: false,
+            ad: false,
+            cd: false,
+            rcode: .NoError,
+            qdcount: 0u16,
+            ancount: answers.len().to_u16(),
+            nscount: 0u16,
+            arcount: 0u16,
+        },
+        questions: [],
+        answers: move answers,
+        authorities: [],
+        additionals: [],
+    }
+    (try dns_wire.encode_message(msg)).ok() ?? []
+}
+
+priv fn question_matches_service(qname: str, qtype: dns_wire.RRType, svc_type: str) -> bool {
+    let svc_norm = normalize_fqdn(svc_type)
+    if svc_norm.is_empty() { return false }
+    if qname == svc_norm {
+        return qtype is .PTR || qtype is .ANY
+    }
+    if qname.ends_with(".${svc_norm}") {
+        return qtype is .SRV || qtype is .TXT || qtype is .ANY || qtype is .PTR
+    }
+    false
+}
+
+priv fn question_matches(q: dns_wire.DnsQuestion, service_types: [str], host_norm: str) -> bool {
+    // Mask off the RFC 6762 §5.4 unicast-response (QU) top bit.
+    let qclass = q.qclass & 0x7fffu16
+    if qclass != dns_wire.DNS_CLASS_IN && qclass != dns_wire.DNS_CLASS_ANY {
+        return false
+    }
+    let qname = normalize_fqdn(q.name)
+    if qname.is_empty() { return false }
+    if !host_norm.is_empty() && qname == host_norm && (q.qtype is .A || q.qtype is .ANY) {
+        return true
+    }
+    for svc_type in service_types {
+        if question_matches_service(qname, q.qtype, svc_type) {
+            return true
+        }
+    }
+    false
+}
+
+/// Returns `true` when `pkt` is a valid RFC 6762 DNS query (`QR=0`, `OPCODE=Query`, `QDCOUNT>=1`)
+/// with at least one question matching `service_types` (`PTR`/`ANY` for a service type, or
+/// `SRV`/`TXT`/`PTR`/`ANY` for an instance beneath a service type) or `host_fqdn` (`A`/`ANY`).
+pub fn is_matching_query(pkt: [u8], service_types: [str], host_fqdn: str = "") -> bool {
+    let .Ok(msg) = (try dns_wire.decode_message(pkt)) else { return false }
+    if msg.header.qr || !(msg.header.opcode is .Query) || msg.questions.is_empty() {
+        return false
+    }
+    let host_norm = normalize_fqdn(host_fqdn)
+    for q in msg.questions {
+        if question_matches(q, service_types, host_norm) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn resolve_announce_ip(cfg_ip: std.sys.Ipv4Addr, last_ip: Option<std.sys.Ipv4Addr>) -> Option<std.sys.Ipv4Addr> needs { std.sys.Net } {
+    if cfg_ip.addr != 0u32 {
+        return .Some(cfg_ip)
+    }
+    let addrs = (try std.sys.Net.local_addrs()).ok() ?? []
+    match pick_lan_ipv4(addrs.view_of()) {
+        .Some(ip) => .Some(ip),
+        .None => last_ip,
+    }
+}
+
+priv fn send_announce_once(
+    fd: std.os.Fd,
+    cfg: MdnsConfig,
+    ip: std.sys.Ipv4Addr,
+    ttl_override: Option<u32>,
+) needs { std.sys.Net } {
+    let eff_cfg = MdnsConfig {
+        host_fqdn: cfg.host_fqdn.clone(),
+        ipv4: ip,
+        services: cfg.services.clone(),
+        ttl: cfg.ttl,
+    }
+    let pkt = build_announce_packet(eff_cfg, ttl_override)
+    if pkt.is_empty() { return }
+    let dest = std.sys.SocketAddr.V4 {
+        ip: std.sys.Ipv4Addr { addr: MDNS_MULTICAST_V4 },
+        port: MDNS_PORT,
+    }
+    if (try std.sys.Net.send_to(fd, dest, pkt.view_of())) is .Err(_) { () }
+}
+
+priv fn open_mdns_listener() -> Option<std.os.Fd> needs { std.sys.Net } {
+    let fd_res = try std.sys.Net.socket(std.sys.IpFamily.V4, std.sys.SockKind.Datagram)
+    let .Ok(fd) = move fd_res else { return .None }
+    let bind_addr = std.sys.SocketAddr.V4 {
+        ip: std.sys.Ipv4Addr.UNSPECIFIED,
+        port: MDNS_PORT,
+    }
+    if (try std.sys.Net.bind(fd, bind_addr)) is .Err(_) {
+        std.sys.Net.close_quiet(move fd)
+        return .None
+    }
+    if (try std.sys.Net.join_multicast_v4(
+        fd,
+        std.sys.Ipv4Addr { addr: MDNS_MULTICAST_V4 },
+        std.sys.Ipv4Addr.UNSPECIFIED,
+    )) is .Err(_) {
+        std.sys.Net.close_quiet(move fd)
+        return .None
+    }
+    if (try std.sys.Net.set_nonblocking(fd, true)) is .Err(_) {
+        std.sys.Net.close_quiet(move fd)
+        return .None
+    }
+    .Some(move fd)
+}
+
+priv fn drain_matching_queries(
+    rfd: std.os.Fd,
+    mut rx_buf: std.bytes.Bytes,
+    service_types: [str],
+    host_fqdn: str,
+) -> bool needs { std.sys.Net } {
+    let matched = false
+    for _ in 0u64..8u64 {
+        rx_buf.clear()
+        let .Ok(_) = (try std.sys.Net.recv_from(rfd, mut rx_buf, MDNS_RX_BUF_CAP)) else { break }
+        if is_matching_query(rx_buf.view_of(), service_types, host_fqdn) {
+            matched = true
+        }
+    }
+    matched
+}
+
+priv fn broadcast_with_resolved_ip(
+    fd: std.os.Fd,
+    cfg: MdnsConfig,
+    mut last_ip: Option<std.sys.Ipv4Addr>,
+    ttl_override: Option<u32>,
+) needs { std.sys.Net } {
+    if resolve_announce_ip(cfg.ipv4, last_ip) is .Some(ip) {
+        last_ip = .Some(ip)
+        send_announce_once(fd, cfg, ip, ttl_override)
+    }
+}
+
+/// Periodically multicasts mDNS-SD announcements for `cfg` on `224.0.0.251:5353` and answers
+/// matching incoming queries until `cancel` is triggered, then multicasts a `TTL=0` goodbye packet
+/// before closing sockets.
+///
+/// If binding the multicast listener on UDP `:5353` fails (for example when another mDNS responder
+/// holds the port), the loop continues in transmit-only announcement mode.
+pub fn run_advertiser(
+    cfg: MdnsConfig,
+    cancel: std.tasks.CancelSource,
+    announce_interval_ms: u64 = DEFAULT_ANNOUNCE_INTERVAL_MS,
+) needs { std.sys.Net, std.tasks.Tasks } {
+    if cfg.services.is_empty() && strip_trailing_dot(cfg.host_fqdn).is_empty() {
+        return
+    }
+    let .Ok(fd) = (try std.sys.Net.socket(std.sys.IpFamily.V4, std.sys.SockKind.Datagram)) else { return }
+    defer std.sys.Net.close_quiet(move fd)
+
+    let rx_opt = open_mdns_listener()
+    defer {
+        if move rx_opt is .Some(rfd) {
+            std.sys.Net.close_quiet(move rfd)
+        }
+    }
+
+    let service_types: Vec<str> = []
+    for svc in cfg.services {
+        service_types.push(svc.service_type.clone())
+    }
+
+    let rx_buf = std.bytes.Bytes.with_capacity(MDNS_RX_BUF_CAP)
+    let raw_slices = announce_interval_ms / MDNS_POLL_SLICE_MS
+    let slices_per_announce: u64 = if raw_slices == 0u64 { 1u64 } else { raw_slices }
+    let elapsed_slices: u64 = 0u64
+    let last_ip: Option<std.sys.Ipv4Addr> = .None
+
+    broadcast_with_resolved_ip(fd, cfg, mut last_ip, .None)
+
+    let tok = cancel.token()
+    while !cancel.is_cancelled() {
+        if tok.wait_timeout(MDNS_POLL_SLICE_NS) {
+            break
+        }
+        elapsed_slices += 1u64
+        let queried = if rx_opt is .Some(rfd) {
+            drain_matching_queries(rfd, mut rx_buf, service_types.view_of(), cfg.host_fqdn)
+        } else {
+            false
+        }
+        if queried || elapsed_slices >= slices_per_announce {
+            elapsed_slices = 0u64
+            broadcast_with_resolved_ip(fd, cfg, mut last_ip, .None)
+        }
+    }
+
+    broadcast_with_resolved_ip(fd, cfg, mut last_ip, .Some(0u32))
+}

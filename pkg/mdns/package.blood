@@ -1,0 +1,14 @@
+/// Pure-Blood RFC 6762 / RFC 6763 mDNS-SD multicast advertiser and responder.
+Package {
+    name: "mdns"
+    version: "0.1.0"
+    caps: []
+    test_caps: [.Net, .Clock, .Scheduler]
+    deps: [
+        Dep {
+            name: "dns_wire"
+            source: .Git { url: "https://github.com/tedin7/blood-dns-wire.git", tag: "v0.1.0" }
+            caps: []
+        }
+    ]
+}

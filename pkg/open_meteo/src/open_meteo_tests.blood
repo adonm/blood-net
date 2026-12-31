@@ -1,0 +1,196 @@
+/// Unit tests for `open_meteo` JSON parsing, WMO mappings, formatting, and `http.Client` seams.
+namespace open_meteo
+
+test "wmo_code_summary and wmo_code_emoji cover all standard WMO buckets" {
+    assert wmo_code_summary(0i32) == "CLEAR"
+    assert wmo_code_emoji(0i32) == "☀️"
+
+    assert wmo_code_summary(1i32) == "PTLY CLDY"
+    assert wmo_code_summary(2i32) == "PTLY CLDY"
+    assert wmo_code_emoji(2i32) == "⛅"
+
+    assert wmo_code_summary(3i32) == "CLOUDY"
+    assert wmo_code_emoji(3i32) == "☁️"
+
+    assert wmo_code_summary(45i32) == "FOG"
+    assert wmo_code_summary(48i32) == "FOG"
+    assert wmo_code_emoji(45i32) == "🌫️"
+
+    assert wmo_code_summary(51i32) == "DRIZZLE"
+    assert wmo_code_summary(57i32) == "DRIZZLE"
+    assert wmo_code_emoji(55i32) == "🌦️"
+
+    assert wmo_code_summary(61i32) == "RAIN"
+    assert wmo_code_summary(67i32) == "RAIN"
+    assert wmo_code_emoji(63i32) == "🌧️"
+
+    assert wmo_code_summary(71i32) == "SNOW"
+    assert wmo_code_summary(77i32) == "SNOW"
+    assert wmo_code_summary(85i32) == "SNOW"
+    assert wmo_code_summary(86i32) == "SNOW"
+    assert wmo_code_emoji(73i32) == "❄️"
+
+    assert wmo_code_summary(80i32) == "SHOWERS"
+    assert wmo_code_summary(82i32) == "SHOWERS"
+    assert wmo_code_emoji(81i32) == "🌧️"
+
+    assert wmo_code_summary(95i32) == "STORM"
+    assert wmo_code_summary(99i32) == "STORM"
+    assert wmo_code_emoji(95i32) == "⛈️"
+
+    assert wmo_code_summary(12i32) == "FAIR"
+    assert wmo_code_emoji(12i32) == "🌤️"
+}
+
+test "WeatherSnapshot formatting produces expected display line and spoken text" {
+    let perth = WeatherSnapshot {
+        location: "Perth",
+        temp_c: 23i32,
+        code: 0i32,
+        summary: "CLEAR",
+        updated_ms: 1_700_000_000_000i64,
+    }
+    assert perth.to_display_line() == "☀️ 23° CLEAR"
+    assert perth.to_spoken() == "23 degrees and clear in Perth."
+
+    let anon = WeatherSnapshot {
+        location: "   ",
+        temp_c: -4i32,
+        code: 73i32,
+        summary: "SNOW",
+        updated_ms: 0i64,
+    }
+    assert anon.to_display_line() == "❄️ -4° SNOW"
+    assert anon.to_spoken() == "-4 degrees and snow."
+}
+
+test "parse_current parses float and negative temperatures with rounding" {
+    let body = "{\"current\":{\"temperature_2m\":22.6,\"weather_code\":2}}"
+    let .Some(snap) = parse_current(body, "  Perth  ", 123456i64) else {
+        assert false
+        return
+    }
+    assert snap.location == "Perth"
+    assert snap.temp_c == 23i32
+    assert snap.code == 2i32
+    assert snap.summary == "PTLY CLDY"
+    assert snap.updated_ms == 123456i64
+
+    let cold = "{\"current\":{\"temperature_2m\":-3.6,\"weather_code\":71}}"
+    let .Some(cold_snap) = parse_current(cold, "Oslo", 999i64) else {
+        assert false
+        return
+    }
+    assert cold_snap.temp_c == -4i32
+    assert cold_snap.summary == "SNOW"
+
+    // Integer temperature and missing weather_code default cleanly
+    let int_body = "{\"current\":{\"temperature_2m\":18}}"
+    let .Some(int_snap) = parse_current(int_body, "Tokyo", 42i64) else {
+        assert false
+        return
+    }
+    assert int_snap.temp_c == 18i32
+    assert int_snap.code == 0i32
+    assert int_snap.summary == "CLEAR"
+}
+
+test "parse_current rejects malformed or incomplete JSON" {
+    assert parse_current("", "Perth", 0i64) is .None
+    assert parse_current("{not json", "Perth", 0i64) is .None
+    assert parse_current("{}", "Perth", 0i64) is .None
+    assert parse_current("{\"current\":{}}", "Perth", 0i64) is .None
+    assert parse_current("{\"current\":{\"temperature_2m\":\"warm\"}}", "Perth", 0i64) is .None
+}
+
+test "parse_geocode extracts display name and formatted 4-decimal coordinates" {
+    let body = "{\"results\":[{\"name\":\"Perth\",\"latitude\":-31.95224,\"longitude\":115.8614}]}"
+    let .Some((name, lat, lon)) = parse_geocode(body) else {
+        assert false
+        return
+    }
+    assert name == "Perth"
+    assert lat == "-31.9522"
+    assert lon == "115.8614"
+
+    let zero_coords = "{\"results\":[{\"name\":\"Null Island\",\"latitude\":-0.00001,\"longitude\":0.005}]}"
+    let .Some((zname, zlat, zlon)) = parse_geocode(zero_coords) else {
+        assert false
+        return
+    }
+    assert zname == "Null Island"
+    assert zlat == "0.0000"
+    assert zlon == "0.0050"
+}
+
+test "parse_geocode rejects empty results and malformed payloads" {
+    assert parse_geocode("") is .None
+    assert parse_geocode("{bad") is .None
+    assert parse_geocode("{}") is .None
+    assert parse_geocode("{\"results\":[]}") is .None
+    assert parse_geocode("{\"results\":\"not-an-array\"}") is .None
+    assert parse_geocode("{\"results\":[{\"name\":\"NoLat\",\"longitude\":10.0}]}") is .None
+    assert parse_geocode("{\"results\":[{\"name\":\"NoLon\",\"latitude\":10.0}]}") is .None
+}
+
+test "fetch_current and geocode_location run cleanly over http.Client.Stub" {
+    provide { http.Client.Stub(.empty()) } {
+        http.ClientStubCtrl.on(
+            .Get,
+            .Url {
+                url: "https://api.open-meteo.com/v1/forecast?latitude=-31.9505&longitude=115.8605&current=temperature_2m,weather_code&timezone=auto",
+            },
+            200u16,
+            "{\"current\":{\"temperature_2m\":24.4,\"weather_code\":0}}",
+        )
+        let .Some(wx) = fetch_current("-31.9505", "115.8605", "Perth", 555i64) else {
+            assert false
+            return
+        }
+        assert wx.location == "Perth"
+        assert wx.temp_c == 24i32
+        assert wx.code == 0i32
+        assert wx.summary == "CLEAR"
+        assert wx.updated_ms == 555i64
+
+        // Non-2xx status returns None
+        http.ClientStubCtrl.on(
+            .Get,
+            .Url {
+                url: "https://api.open-meteo.com/v1/forecast?latitude=0&longitude=0&current=temperature_2m,weather_code&timezone=auto",
+            },
+            503u16,
+            "unavailable",
+        )
+        assert fetch_current("0", "0", "Nowhere", 0i64) is .None
+
+        // Direct lat,lon shortcut avoids HTTP call
+        let .Some((coord_label, lat, lon)) = geocode_location("  -31.9505, 115.8605  ") else {
+            assert false
+            return
+        }
+        assert coord_label == "-31.9505, 115.8605"
+        assert lat == "-31.9505"
+        assert lon == "115.8605"
+
+        // Empty query returns None
+        assert geocode_location("   ") is .None
+
+        // City name query URL-encodes spaces and parses geocoding response
+        http.ClientStubCtrl.on(
+            .Get,
+            .Url {
+                url: "https://geocoding-api.open-meteo.com/v1/search?name=New%20York&count=1&language=en&format=json",
+            },
+            200u16,
+            "{\"results\":[{\"name\":\"New York\",\"latitude\":40.71427,\"longitude\":-74.00597}]}",
+        )
+        let .Some((city, ny_lat, ny_lon)) = geocode_location("New York") else {
+            assert false
+            return
+        }
+        assert city == "New York"
+        assert ny_lat == "40.7143"
+        assert ny_lon == "-74.0060"
+    }
+}

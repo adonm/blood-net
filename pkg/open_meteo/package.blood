@@ -1,0 +1,9 @@
+/// Pure-Blood keyless Open-Meteo geocoding and current weather client.
+Package {
+    name: "open_meteo"
+    version: "0.1.0"
+    caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler]
+    deps: [
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+    ]
+}
