@@ -1,8 +1,8 @@
 /// Pure-Blood generic MQTT 3.1.1 / 5.0 broker state machine with retained messages, persistent sessions, and client events.
 Package {
     name: "mqtt_broker"
-    version: "0.2.0"
-    caps: []
+    version: "0.2.1"
+    caps: [.Net]
     test_caps: [.Net, .Clock, .Scheduler]
     deps: [Dep { name: "mqtt", caps: [] }]
 }
